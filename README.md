@@ -1,45 +1,105 @@
 <!-- SPDX-License-Identifier: MIT -->
 
 [![License](https://img.shields.io/badge/license-MIT-blue)](./LICENSE)
-[![Rust](https://img.shields.io/badge/rust-1.100.1-orange.svg)](./rust-toolchain.toml)
+[![Crates.io](https://img.shields.io/crates/v/xynthex-rs)](https://crates.io/crates/xynthex-rs)
+[![Release](https://img.shields.io/github/v/release/quantstratum/xynthex-rs)](https://github.com/quantstratum/xynthex-rs/releases)
+[![Rust](https://img.shields.io/badge/rust-1.100.1%2B-orange.svg)](./rust-toolchain.toml)
+[![Stars](https://img.shields.io/github/stars/quantstratum/xynthex-rs.svg)](https://github.com/quantstratum/xynthex-rs/stargazers)
+[![Issues](https://img.shields.io/github/issues/quantstratum/xynthex-rs.svg)](https://github.com/quantstratum/xynthex-rs/issues)
+[![PRs](https://img.shields.io/github/issues-pr/quantstratum/xynthex-rs.svg)](https://github.com/quantstratum/xynthex-rs/pulls)
 [![Live Exchange](https://img.shields.io/badge/live-xynthex.quantstratum.com-brightgreen)](https://xynthex.quantstratum.com)
 [![Documentation](https://img.shields.io/badge/docs-docs.rs%2Fxynthex--rs-blue)](https://docs.rs/xynthex-rs)
 
 # xynthex-rs
 
-Official pure-Rust client library (`#![forbid(unsafe_code)]`) for the [Xynthex](https://github.com/quantstratum/xynthex) multi-instrument exchange.
+Official pure-Rust client library (`#![forbid(unsafe_code)]`) for the [Xynthex](https://github.com/quantstratum/xynthex) deterministic multi-instrument exchange.
 
-`xynthex-rs` provides strongly typed, exact-integer async clients and wire codecs for all five Xynthex TLS gateways: **REST**, **WebSocket**, **FIX 4.4**, **SBE Order Entry (FIXP)**, and **SBE Market Data**. Prices, quantities, positions, and cash quanta use exact fixed-point integer types (`Ticks`, `Lots`, `SignedLots`, `CashQuanta`, `Dec128`) with zero `f64` arithmetic.
+`xynthex-rs` provides strongly typed, exact-integer async clients and wire-accurate binary/text codecs for all five Xynthex TLS gateways: **REST**, **WebSocket**, **FIX 4.4**, **SBE Market Data**, and **SBE Order Entry (FIXP)**. Every price, quantity, position, and cash balance uses exact fixed-point integer representations (`Ticks`, `Lots`, `SignedLots`, `CashQuanta`, `Dec128`) with zero `f64` arithmetic across the entire crate.
+
+## Key Features
+
+- **Complete Coverage of All Five Xynthex TLS Gateways**:
+  - **REST API (`RestClient`)**: Public discovery (`/auth/config`, `/api/v1/status`, `/api/v1/openapi.json`) and authenticated queries for runs, instruments, L2 books, trades, candles, index history, marks, funding, reference prices, open triggers, and account equity.
+  - **WebSocket (`WsClient`)**: Full-duplex JSON streaming (`/ws`) for real-time L2 book snapshots and deltas, trades, reference data, account snapshots, order lifecycle, conditional triggers, and `acctSeq` execution report replay.
+  - **FIX 4.4 (`FixClient`)**: Pure-Rust SOH-delimited FIX 4.4 encoder/decoder and async TLS session client (`ACC<account_id>` to `XYNTHEX`) supporting `Logon` with `CancelOnDisconnect (20001)`, `SecurityListRequest`, `NewOrderSingle`, `OrderCancelReplaceRequest`, `OrderCancelRequest`, `AccountReportRequest (U1)`, heartbeats, and `Logout`.
+  - **SBE Market Data (`SbeMdClient`)**: Length-prefixed (`u32` LE) SBE 1.0 (`schemaId = 22617`, `version = 3`, templates `1..=24`) binary feed client over TLS for ultra-low-latency L2 books, trades, marks, funding, and reference snapshots.
+  - **SBE Order Entry / FIXP (`SbeOeClient`)**: SOFH (`0xEB50`) + FIXP (`schemaId = 2748`, `version = 0`) + SBE 1.0 (`schemaId = 22617`, `version = 3`, templates `100..=129`) binary order-entry client with automated `Negotiate -> Establish` handshake, order/trigger management, sequence heartbeats, and graceful `Terminate`.
+- **Memory-Safe & Pure Rust (`#![forbid(unsafe_code)]`)**:
+  - Zero `unsafe` blocks anywhere in the crate; TLS is handled in pure Rust via `rustls` (`aws-lc-rs` + `webpki-roots`), `tokio-rustls`, `tokio-tungstenite`, and `reqwest`.
+- **Zero `f64` Exact Fixed-Point Numeric Model**:
+  - All monetary and book quantities are represented as exact integer types (`Ticks(u128)`, `Lots(u64)`, `SignedLots(i64)`, `CashQuanta(i128)`, and `Dec128 { lo, hi, scale }`) with lossless JSON string-integer serialization and exact little-endian SBE composites.
+- **Unified S1 Reason Codes (`ReasonCode`, `0..=31`)**:
+  - Shared `#[repr(u16)]` `ReasonCode` enum with canonical string and numeric mappings consistent across REST, WebSocket, FIX 4.4, SBE-MD, and SBE-OE.
+- **Strict No-Panic Library Discipline**:
+  - Enforced via Cargo lints: `missing_docs = "deny"`, `unwrap_used = "deny"`, `expect_used = "deny"`, `indexing_slicing = "deny"`, `panic = "deny"`, `todo = "deny"`, `unimplemented = "deny"`, `dbg_macro = "deny"`, `print_stdout = "deny"`, and `print_stderr = "deny"`. All failures surface through the typed `#[non_exhaustive]` `Error` enum.
 
 ## Architecture
 
 ```mermaid
 flowchart LR
-    App["Your Rust Trading Bot / App"] --> REST["RestClient\n(HTTPS /api/v1/*)"]
+    App["Your Rust Trading Bot / App"] --> REST["RestClient\n(HTTPS /api/v1/* & /auth/config)"]
     App --> WS["WsClient\n(WSS /ws JSON)"]
-    App --> FIX["FixClient\n(FIX 4.4 over TLS)"]
-    App --> SBEOE["SbeOeClient\n(FIXP + SOFH SBE over TLS)"]
-    App --> SBEMD["SbeMdClient\n(4B LE SBE over TLS)"]
+    App --> FIX["FixClient\n(FIX 4.4 SOH over TLS)"]
+    App --> SBEMD["SbeMdClient\n(4B LE SBE 1.0 over TLS)"]
+    App --> SBEOE["SbeOeClient\n(SOFH + FIXP + SBE 1.0 over TLS)"]
     REST -->|":443 HTTPS"| Venue["xynthex.quantstratum.com"]
     WS -->|":443 WSS"| Venue
-    FIX -->|":9878 TLS"| Venue
-    SBEOE -->|":9879 TLS"| Venue
-    SBEMD -->|":9880 TLS"| Venue
+    FIX -->|":9878 TLS TCP"| Venue
+    SBEOE -->|":9879 TLS TCP"| Venue
+    SBEMD -->|":9880 TLS TCP"| Venue
 ```
 
-## Supported Protocols
+## Modules
 
-| Protocol | Client Type | Default Endpoint | Transport | Auth |
+| Module | Role | Unsafe Policy |
+|---|---|---|
+| `xynthex_rs` (`src/lib.rs`) | Crate root, re-exports (`Error`, `Result`, `Ticks`, `Lots`, `SignedLots`, `CashQuanta`, `Dec128`, `ReasonCode`, `ClientConfig`) | `#![forbid(unsafe_code)]` |
+| `xynthex_rs::types` (`src/types.rs`) | Exact fixed-point units, unified S1 `ReasonCode` (`0..=31`), protocol enums, serde string-integer helpers, and TLS connector | `#![forbid(unsafe_code)]` |
+| `xynthex_rs::error` (`src/error.rs`) | Typed `#[non_exhaustive]` `Error` enum (`thiserror`) and `Result<T>` alias | `#![forbid(unsafe_code)]` |
+| `xynthex_rs::rest` (`src/rest.rs`) | Async `RestClient` and typed response models for `/auth/config` and `/api/v1/*` | `#![forbid(unsafe_code)]` |
+| `xynthex_rs::ws` (`src/ws.rs`) | Async `WsClient`, `WsScope`, `ClientMessage`, `ServerMessage`, and `PlaceTriggerParams` | `#![forbid(unsafe_code)]` |
+| `xynthex_rs::fix` (`src/fix.rs`) | Async `FixClient`, `FixMessage`, `FixMsgType`, SOH framing, `BodyLength` and `CheckSum` validation | `#![forbid(unsafe_code)]` |
+| `xynthex_rs::sbe::codec` (`src/sbe/codec.rs`) | 6-byte BE SOFH (`0xEB50`), 4-byte LE MD framing, 8-byte SBE header, and bounds-checked readers/writers | `#![forbid(unsafe_code)]` |
+| `xynthex_rs::sbe::fixp` (`src/sbe/fixp.rs`) | All 17 FIXP session templates (`schemaId = 2748`, `version = 0`) and `FlowType` | `#![forbid(unsafe_code)]` |
+| `xynthex_rs::sbe::md` (`src/sbe/md.rs`) | SBE Market Data templates (`1..=24`, `schemaId = 22617` v3) and async `SbeMdClient` | `#![forbid(unsafe_code)]` |
+| `xynthex_rs::sbe::oe` (`src/sbe/oe.rs`) | SBE Order Entry templates (`100..=129`, `schemaId = 22617` v3), `SbePlaceTrigger`, and async `SbeOeClient` | `#![forbid(unsafe_code)]` |
+
+## Live Public Instance & Endpoints
+
+A public Xynthex venue is hosted at **[https://xynthex.quantstratum.com](https://xynthex.quantstratum.com)**. Sign in with Google OIDC or create a 24-hour guest account to mint a unified Ed25519 API key that authenticates across all five gateways:
+
+| Protocol | Endpoint | Transport / Framing | Auth | Frame Limit |
 |---|---|---|---|---|
-| **REST API** | `RestClient` | `https://xynthex.quantstratum.com` | HTTPS (rustls) | `Authorization: Bearer <token>` |
-| **WebSocket** | `WsClient` | `wss://xynthex.quantstratum.com/ws` | WSS (rustls), JSON | `token` in `hello` frame |
-| **FIX 4.4** | `FixClient` | `xynthex.quantstratum.com:9878` | FIX 4.4 over TLS | `Username(553)` + `Password(554)` |
-| **SBE Order Entry** | `SbeOeClient` | `xynthex.quantstratum.com:9879` | SOFH (`0xEB50`) + FIXP (`2748` v0) + SBE (`22617` v3) | `Credentials(100)` in Negotiate & Establish |
-| **SBE Market Data** | `SbeMdClient` | `xynthex.quantstratum.com:9880` | 4B LE length prefix + SBE (`22617` v3) | `token` in `MdLogon(1)` |
+| **Gateway Discovery** | `https://xynthex.quantstratum.com/auth/config` | HTTPS JSON | Public (no auth) | Standard HTTP |
+| **REST API** | `https://xynthex.quantstratum.com/api/v1/*` | HTTPS (rustls), JSON | `Authorization: Bearer <token>` | Standard HTTP |
+| **WebSocket** | `wss://xynthex.quantstratum.com/ws` | WSS (rustls), UTF-8 JSON | `token` in `hello` frame (within 5s) | WS message |
+| **FIX 4.4 Order Entry** | `xynthex.quantstratum.com:9878` | FIX 4.4 SOH over TLS | `SenderCompID=ACC<id>`, `Username(553)`, `Password(554)` | FIX frame |
+| **SBE Order Entry (FIXP)** | `xynthex.quantstratum.com:9879` | 6B BE SOFH (`0xEB50`) + FIXP (`2748` v0) + SBE (`22617` v3) over TLS | Embedded `Credentials (100)` in `Negotiate` & `Establish` | `4,096` bytes (`SOFH_MAX_FRAME`) |
+| **SBE Market Data** | `xynthex.quantstratum.com:9880` | 4B LE length prefix + SBE (`22617` v3) over TLS | `token` in `MdLogon (1)` | `65,536` bytes (`MD_MAX_FRAME`) |
+
+## Exact Units & Wire Numeric Model
+
+Xynthex never uses IEEE 754 floats for prices, sizes, or accounting. Every value is represented in exact integer or fixed-scale units:
+
+| Concept | Rust Type | Wire Encoding | Exact Formula / Definition |
+|---|---|---|---|
+| **Price in Ticks** | `Ticks(u128)` | JSON decimal string; SBE `Ticks128` (`lo: u64`, `hi: u64`) | `price = ticks * tick` (instrument tick size in quote currency) |
+| **Order Quantity** | `Lots(u64)` | JSON decimal string; SBE `u64` LE | `qty = lots * lot` (instrument lot size in base/contract units) |
+| **Signed Position** | `SignedLots(i64)` | JSON decimal string; SBE `i64` LE | Positive for long positions, negative for short positions |
+| **Contract Multiplier (`M`)** | `InstrumentDefinition.contract_size` | Exact decimal string / `Dec128` | Notional per lot: `M = lot * contract_size` |
+| **Cash Quantum** | `CashQuanta(i128)` | JSON decimal string; SBE `Quanta128` (`lo: u64`, `hi: i64`) | `10^-cashDecimals` USDC (default `cashDecimals = 6`, i.e. `10^-6` USDC) |
+| **Cash Scale Factor (`k_cash`)** | Derived per instrument | Integer `10^cashDecimals` | Cash flow in quanta = `round_exact(ticks * lots * tick * M * k_cash)` |
+| **Scaled Decimal** | `Dec128 { lo: u64, hi: i64, scale: u8 }` | SBE 17-byte composite (`lo`, `hi`, `scale`) | Exact decimal `mantissa * 10^(-scale)` used for marks, index, funding, and forwards |
 
 ## Installation
 
-Add `xynthex-rs` to your `Cargo.toml` (MSRV: Rust `1.100.1`, edition `2024`):
+Supported MSRV: Rust `1.100.1` (edition `2024`, pinned in [`rust-toolchain.toml`](./rust-toolchain.toml)).
+
+```sh
+cargo add xynthex-rs
+```
+
+Or add `xynthex-rs` directly to your `Cargo.toml`:
 
 ```toml
 [dependencies]
@@ -49,98 +109,148 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 
 ## Quick Start
 
-### 1. REST Client
+### 1. REST API (`RestClient`)
 
 ```rust,no_run
-use xynthex_rs::rest::RestClient;
+use xynthex_rs::rest::{CandleQuery, RestClient};
+use xynthex_rs::types::DEFAULT_REST_ORIGIN;
 
 #[tokio::main]
-async fn main() -> Result<(), xynthex_rs::Error> {
-    let client = RestClient::new("https://xynthex.quantstratum.com", Some("your-api-token"))?;
+async fn main() -> xynthex_rs::Result<()> {
+    let client = RestClient::new(DEFAULT_REST_ORIGIN, Some("your-api-token"))?;
+    let auth_cfg = client.auth_config().await?;
     let status = client.status().await?;
+    let run = client.run().await?;
     let instruments = client.instruments(Some("active")).await?;
-    let _ = (status, instruments);
+    let book = client.book(1).await?;
+    let trades = client.trades(1, Some(20)).await?;
+    let candles = client
+        .candles("XYZ-USDC", &CandleQuery { tf: Some("1m".to_owned()), limit: Some(100), ..CandleQuery::default() })
+        .await?;
+    let equity = client.equity().await?;
+    let _ = (auth_cfg, status, run, instruments, book, trades, candles, equity);
     Ok(())
 }
 ```
 
-### 2. WebSocket Client
+### 2. WebSocket (`WsClient`)
 
 ```rust,no_run
-use xynthex_rs::types::{CodMode, Side, OrderType, Tif, Ticks, Lots};
-use xynthex_rs::ws::{WsClient, WsScope};
+use xynthex_rs::types::{
+    CodMode, DEFAULT_WS_URL, Lots, OrderLookupBy, OrderType, Side, Ticks, Tif, TriggerOp,
+    TriggerSource,
+};
+use xynthex_rs::ws::{PlaceTriggerParams, ServerMessage, WsClient, WsScope};
 
 #[tokio::main]
-async fn main() -> Result<(), xynthex_rs::Error> {
-    let mut ws = WsClient::connect("wss://xynthex.quantstratum.com/ws", "your-api-token").await?;
+async fn main() -> xynthex_rs::Result<()> {
+    let mut ws = WsClient::connect(DEFAULT_WS_URL, "your-api-token").await?;
     ws.subscribe(1, WsScope::All, None).await?;
-    ws.open_session(2, CodMode::AccountDefault).await?;
-    ws.new_order(1, 1001, 1, Side::Buy, Lots(10), OrderType::Limit, Ticks(10_000), Tif::Gtc).await?;
-    let _frame = ws.next_message().await?;
+    ws.subscribe(2, WsScope::Account, None).await?;
+    ws.open_session(3, CodMode::On).await?;
+    ws.report_replay_request(10, 0).await?;
+
+    ws.new_order(11, 1001, 1, Side::Buy, Lots(10), OrderType::Limit, Ticks(10_000), Tif::Gtc).await?;
+    ws.replace_order(12, OrderLookupBy::ClOrdId, 0, 1001, Ticks(10_050), Lots(15)).await?;
+    ws.cancel_order(13, OrderLookupBy::ClOrdId, 0, 1001).await?;
+    ws.place_trigger(PlaceTriggerParams {
+        req_id: 14, cl_ord_id: 2001, instrument: 1, side: Side::Sell, qty: Lots(10),
+        source: TriggerSource::Mark, op: TriggerOp::AtOrBelow, level: Ticks(9_500),
+        ord_type: OrderType::Market, price: Ticks(0), tif: None, reduce_only: true, oco: 0,
+    }).await?;
+    ws.cancel_trigger(15, 2001).await?;
+
+    if let ServerMessage::OrderAccepted(payload) = ws.next_message().await? {
+        let _ = payload;
+    }
+    ws.close_session().await?;
+    ws.close().await?;
     Ok(())
 }
 ```
 
-### 3. FIX 4.4 Client
+### 3. FIX 4.4 (`FixClient`)
 
 ```rust,no_run
-use xynthex_rs::fix::FixClient;
-use xynthex_rs::types::{Side, FixOrdType, Tif, Lots};
+use xynthex_rs::fix::{FixClient, FixMsgType};
+use xynthex_rs::types::{DEFAULT_FIX_PORT, DEFAULT_HOST, FixOrdType, Lots, Side, Tif};
 
 #[tokio::main]
-async fn main() -> Result<(), xynthex_rs::Error> {
-    let mut fix = FixClient::connect("xynthex.quantstratum.com", 9878, 42, "your-api-token").await?;
-    fix.logon(30, None).await?;
+async fn main() -> xynthex_rs::Result<()> {
+    let mut fix = FixClient::connect(DEFAULT_HOST, DEFAULT_FIX_PORT, 42, "your-api-token").await?;
+    fix.logon(30, Some(true)).await?; // HeartBtInt=30s, CancelOnDisconnect(20001)=Y
+    let logon_ack = fix.next_message().await?;
+    assert_eq!(logon_ack.msg_type, FixMsgType::Logon);
+
+    fix.security_list_request("sec-req-1", Some(1)).await?;
     fix.new_order_single(
-        1001,
-        Some("XYZ-USDC"),
-        Some(1),
-        Side::Buy,
-        Lots(10),
-        FixOrdType::Limit,
-        Some("100.00"),
-        None,
-        Some(Tif::Gtc),
-        false,
-        None,
+        1001, Some("XYZ-USDC"), Some(1), Side::Buy, Lots(10), FixOrdType::Limit,
+        Some("100.00"), None, Some(Tif::Gtc), false, None,
     ).await?;
-    let _reply = fix.next_message().await?;
+    fix.replace_order(1002, 1001, None, Some("XYZ-USDC"), Some(1), Side::Buy, Lots(12), "100.50").await?;
+    fix.cancel_order(1003, 1002, None, Some("XYZ-USDC"), Some(1), Side::Buy, Some(Lots(12))).await?;
+
+    let _exec_report = fix.next_message().await?;
+    fix.logout(Some("normal shutdown")).await?;
     Ok(())
 }
 ```
 
-### 4. SBE Order Entry (FIXP) Client
+### 4. SBE Market Data (`SbeMdClient`)
 
 ```rust,no_run
-use xynthex_rs::sbe::oe::SbeOeClient;
-use xynthex_rs::types::{CodMode, Side, OrderType, Tif, Ticks, Lots};
+use xynthex_rs::sbe::md::{SbeMdClient, SbeMdMessage, SbeScope};
+use xynthex_rs::types::{DEFAULT_HOST, DEFAULT_SBE_MD_PORT};
 
 #[tokio::main]
-async fn main() -> Result<(), xynthex_rs::Error> {
-    let mut oe = SbeOeClient::connect(
-        "xynthex.quantstratum.com",
-        9879,
-        42,
-        "your-api-token",
-        CodMode::AccountDefault,
-        1_000,
-    ).await?;
-    oe.new_order(1001, 1, Side::Buy, Lots(10), OrderType::Limit, Ticks(10_000), Tif::Gtc).await?;
-    let _msg = oe.next_message().await?;
-    Ok(())
-}
-```
-
-### 5. SBE Market Data Client
-
-```rust,no_run
-use xynthex_rs::sbe::md::{SbeMdClient, SbeScope};
-
-#[tokio::main]
-async fn main() -> Result<(), xynthex_rs::Error> {
-    let mut md = SbeMdClient::connect("xynthex.quantstratum.com", 9880, "your-api-token").await?;
+async fn main() -> xynthex_rs::Result<()> {
+    let mut md = SbeMdClient::connect(DEFAULT_HOST, DEFAULT_SBE_MD_PORT, "your-api-token").await?;
+    let _ack = md.logon_ack();
     md.subscribe(1, SbeScope::All, &[]).await?;
-    let _event = md.next_message().await?;
+    md.subscribe(2, SbeScope::Reference, &[]).await?;
+
+    match md.next_message().await? {
+        SbeMdMessage::BookSnapshot { instrument, levels, .. } => { let _ = (instrument, levels); }
+        SbeMdMessage::Trade { instrument, price, qty, .. } => { let _ = (instrument, price, qty); }
+        other => { let _ = other; }
+    }
+    md.unsubscribe(3, SbeScope::Reference, &[]).await?;
+    Ok(())
+}
+```
+
+### 5. SBE Order Entry / FIXP (`SbeOeClient`)
+
+```rust,no_run
+use xynthex_rs::sbe::oe::{SbeOeClient, SbeOeInbound, SbePlaceTrigger};
+use xynthex_rs::types::{
+    CodMode, DEFAULT_HOST, DEFAULT_SBE_OE_PORT, Lots, OrderLookupBy, OrderType, Side, Ticks, Tif,
+    TriggerOp, TriggerSource,
+};
+
+#[tokio::main]
+async fn main() -> xynthex_rs::Result<()> {
+    // TLS connect + FIXP Negotiate -> Establish with Credentials (100)
+    let mut oe = SbeOeClient::connect(
+        DEFAULT_HOST, DEFAULT_SBE_OE_PORT, 42, "your-api-token", CodMode::On, 1_000,
+    ).await?;
+
+    oe.new_order(1001, 1, Side::Buy, Lots(10), OrderType::Limit, Ticks(10_000), Tif::Gtc).await?;
+    oe.replace_order(OrderLookupBy::ClOrdId, 0, 1001, Ticks(10_050), Lots(15)).await?;
+    oe.cancel_order(OrderLookupBy::ClOrdId, 0, 1001).await?;
+    oe.place_trigger(SbePlaceTrigger {
+        cl_ord_id: 2001, instrument: 1, side: Side::Sell, qty: Lots(10),
+        source: TriggerSource::Mark, op: TriggerOp::AtOrBelow, level: Ticks(9_500),
+        ord_type: OrderType::Market, price: Ticks(0), tif: Tif::Gtc, reduce_only: true, oco: 0,
+    }).await?;
+    oe.cancel_trigger(2001).await?;
+
+    match oe.next_message().await? {
+        SbeOeInbound::App(msg) => { let _ = msg; }
+        SbeOeInbound::Fixp(session_msg) => { let _ = session_msg; }
+    }
+    oe.send_sequence_heartbeat().await?;
+    oe.terminate("normal shutdown").await?;
     Ok(())
 }
 ```
@@ -151,21 +261,19 @@ async fn main() -> Result<(), xynthex_rs::Error> {
 xynthex-rs/
 ├── src/
 │   ├── lib.rs            # Crate root (#![forbid(unsafe_code)], #![deny(missing_docs)])
-│   ├── types.rs          # Exact fixed-point units, ReasonCode (0..31), shared enums & config
+│   ├── types.rs          # Exact fixed-point units, ReasonCode (0..=31), shared enums & TLS config
 │   ├── error.rs          # Typed #[non_exhaustive] Error enum (thiserror)
 │   ├── rest.rs           # Async REST client (/api/v1/* and /auth/config)
-│   ├── ws.rs             # Async WebSocket client and typed frames
+│   ├── ws.rs             # Async WebSocket client and typed JSON frames
 │   ├── fix.rs            # Async FIX 4.4 TLS client and SOH encoder/decoder
 │   └── sbe/
 │       ├── mod.rs        # SBE module root
 │       ├── codec.rs      # SOFH (0xEB50), 4B LE framing, 8B SBE header, composites
 │       ├── fixp.rs       # FIXP session templates (schema 2748 v0)
-│       ├── md.rs         # SBE Market Data templates (1..24) and async SbeMdClient
-│       └── oe.rs         # SBE Order Entry templates (100..129) and async SbeOeClient
+│       ├── md.rs         # SBE Market Data templates (1..=24) and async SbeMdClient
+│       └── oe.rs         # SBE Order Entry templates (100..=129) and async SbeOeClient
 ├── rules/
-│   └── global_rules.md   # Engineering and safety rules
-├── .github/workflows/
-│   └── ci.yml            # GitHub Actions CI
+│   └── global_rules.md   # Engineering, safety, and exact-arithmetic rules
 ├── Cargo.toml
 ├── Makefile
 ├── clippy.toml
@@ -179,7 +287,20 @@ xynthex-rs/
 make pre-push
 ```
 
-`make pre-push` runs `fmt-check`, `lint` (`clippy --all-targets --all-features -- -D warnings`), `doc` (`RUSTDOCFLAGS="-D warnings"`), `test`, and `build-release` (`RUSTFLAGS="-D warnings"`).
+`make pre-push` runs the full local verification pipeline:
+
+1. `fmt-check`: `cargo fmt --all -- --check`
+2. `lint`: `cargo clippy --all-targets --all-features -- -D warnings`
+3. `doc`: `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features`
+4. `test`: `cargo test --all-targets --all-features`
+5. `build-release`: `RUSTFLAGS="-D warnings" cargo build --release --all-features`
+
+## Documentation
+
+- [API Documentation (docs.rs)](https://docs.rs/xynthex-rs)
+- [Engineering & Safety Rules](./rules/global_rules.md)
+- [Live Xynthex Exchange](https://xynthex.quantstratum.com)
+- [Xynthex Exchange Repository](https://github.com/quantstratum/xynthex)
 
 ## License
 
@@ -191,5 +312,5 @@ MIT; see [LICENSE](./LICENSE).
 - **Email:** joaquin.bejar@quantstratum.com
 - **Telegram:** `@joaquin_bejar`
 - **Repository:** https://github.com/quantstratum/xynthex-rs
-- **Exchange:** https://xynthex.quantstratum.com
+- **Documentation:** https://docs.rs/xynthex-rs
 - **Web:** https://quantstratum.com
