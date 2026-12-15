@@ -418,9 +418,11 @@ impl fmt::Display for ReasonCode {
 #[serde(rename_all = "camelCase")]
 #[repr(u8)]
 pub enum Side {
-    /// Buy / Bid (`0` in SBE, `"1"` in FIX, `"buy"` in JSON).
+    /// Buy / Bid (`0` in SBE, `"1"` in FIX, `"buy"` in order JSON, `"bid"` in book/trade JSON).
+    #[serde(alias = "bid")]
     Buy = 0,
-    /// Sell / Ask (`1` in SBE, `"2"` in FIX, `"sell"` in JSON).
+    /// Sell / Ask (`1` in SBE, `"2"` in FIX, `"sell"` in order JSON, `"ask"` in book/trade JSON).
+    #[serde(alias = "ask")]
     Sell = 1,
 }
 
@@ -687,16 +689,20 @@ impl TriggerOp {
 
 /// Instrument product class.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "PascalCase")]
 #[repr(u8)]
 pub enum InstrumentKind {
     /// Spot market (`0`).
+    #[serde(alias = "spot")]
     Spot = 0,
     /// Dated future (`1`).
+    #[serde(alias = "future")]
     Future = 1,
     /// Perpetual swap (`2`).
+    #[serde(alias = "perpetual")]
     Perpetual = 2,
     /// European option (`3`).
+    #[serde(alias = "option")]
     Option = 3,
 }
 
@@ -716,14 +722,17 @@ impl InstrumentKind {
 
 /// Option right (`putCall`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "PascalCase")]
 #[repr(u8)]
 pub enum PutCall {
     /// Not an option (`0`).
+    #[serde(alias = "none")]
     None = 0,
     /// Call option (`1`).
+    #[serde(alias = "call")]
     Call = 1,
     /// Put option (`2`).
+    #[serde(alias = "put")]
     Put = 2,
 }
 
@@ -742,16 +751,20 @@ impl PutCall {
 
 /// Lifecycle status of an instrument.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "PascalCase")]
 #[repr(u8)]
 pub enum InstrumentStatus {
     /// Active for trading (`0`).
+    #[serde(alias = "active")]
     Active = 0,
     /// Temporarily halted (`1`).
+    #[serde(alias = "halted")]
     Halted = 1,
     /// Undergoing expiry settlement (`2`).
+    #[serde(alias = "settling")]
     Settling = 2,
     /// Expired (`3`).
+    #[serde(alias = "expired")]
     Expired = 3,
 }
 
@@ -1017,5 +1030,53 @@ mod tests {
         let rendered = format!("{cfg:?}");
         assert!(!rendered.contains("super-secret-token"));
         assert!(rendered.contains("<redacted>"));
+    }
+
+    #[test]
+    fn wire_enums_accept_live_server_casing_and_aliases() {
+        // Side: order JSON uses buy/sell, market-data book/trade JSON uses bid/ask.
+        assert_eq!(serde_json::from_str::<Side>("\"buy\"").unwrap(), Side::Buy);
+        assert_eq!(serde_json::from_str::<Side>("\"bid\"").unwrap(), Side::Buy);
+        assert_eq!(
+            serde_json::from_str::<Side>("\"sell\"").unwrap(),
+            Side::Sell
+        );
+        assert_eq!(serde_json::from_str::<Side>("\"ask\"").unwrap(), Side::Sell);
+        assert_eq!(serde_json::to_string(&Side::Buy).unwrap(), "\"buy\"");
+        assert_eq!(serde_json::to_string(&Side::Sell).unwrap(), "\"sell\"");
+
+        // InstrumentKind, PutCall, InstrumentStatus: live server sends PascalCase.
+        assert_eq!(
+            serde_json::from_str::<InstrumentKind>("\"Spot\"").unwrap(),
+            InstrumentKind::Spot
+        );
+        assert_eq!(
+            serde_json::from_str::<InstrumentKind>("\"Perpetual\"").unwrap(),
+            InstrumentKind::Perpetual
+        );
+        assert_eq!(
+            serde_json::from_str::<InstrumentKind>("\"spot\"").unwrap(),
+            InstrumentKind::Spot
+        );
+        assert_eq!(
+            serde_json::from_str::<PutCall>("\"None\"").unwrap(),
+            PutCall::None
+        );
+        assert_eq!(
+            serde_json::from_str::<PutCall>("\"Call\"").unwrap(),
+            PutCall::Call
+        );
+        assert_eq!(
+            serde_json::from_str::<PutCall>("\"put\"").unwrap(),
+            PutCall::Put
+        );
+        assert_eq!(
+            serde_json::from_str::<InstrumentStatus>("\"Active\"").unwrap(),
+            InstrumentStatus::Active
+        );
+        assert_eq!(
+            serde_json::from_str::<InstrumentStatus>("\"active\"").unwrap(),
+            InstrumentStatus::Active
+        );
     }
 }

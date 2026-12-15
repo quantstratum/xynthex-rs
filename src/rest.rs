@@ -84,9 +84,9 @@ pub struct StatusAnswer {
     /// Optional waiting-on detail.
     #[serde(default)]
     pub waiting_on: Option<Value>,
-    /// Optional historical runs list.
+    /// Optional history writer status object.
     #[serde(default)]
-    pub history: Option<Vec<Value>>,
+    pub history: Option<Value>,
 }
 
 /// Response from `GET /api/v1/run`.
@@ -327,17 +327,17 @@ pub struct MarkEntry {
         deserialize_with = "str_num::deserialize_u64"
     )]
     pub inst_seq: u64,
-    /// Event timestamp.
-    #[serde(
-        serialize_with = "str_num::serialize_u64",
-        deserialize_with = "str_num::deserialize_u64"
-    )]
-    pub event_t: u64,
+    /// Optional event timestamp.
+    #[serde(default, with = "str_num::opt_u64_serde")]
+    pub event_t: Option<u64>,
     /// Exact decimal mark price string.
     pub value: String,
     /// Optional open interest in lots.
     #[serde(default)]
     pub open_interest: Option<Lots>,
+    /// Optional instrument trading status.
+    #[serde(default)]
+    pub status: Option<InstrumentStatus>,
 }
 
 /// Response from `GET /api/v1/marks`.
@@ -439,18 +439,12 @@ pub struct BookAnswer {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TradeRecord {
-    /// Instrument sequence number.
-    #[serde(
-        serialize_with = "str_num::serialize_u64",
-        deserialize_with = "str_num::deserialize_u64"
-    )]
-    pub inst_seq: u64,
-    /// Trade event timestamp.
-    #[serde(
-        serialize_with = "str_num::serialize_u64",
-        deserialize_with = "str_num::deserialize_u64"
-    )]
-    pub event_t: u64,
+    /// Optional instrument sequence number.
+    #[serde(default, with = "str_num::opt_u64_serde")]
+    pub inst_seq: Option<u64>,
+    /// Optional trade event timestamp.
+    #[serde(default, with = "str_num::opt_u64_serde")]
+    pub event_t: Option<u64>,
     /// Exchange trade identifier.
     #[serde(
         serialize_with = "str_num::serialize_u64",
@@ -506,8 +500,9 @@ pub struct CandleQuery {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CandlesAnswer {
-    /// Numeric instrument identifier.
-    pub instrument: u32,
+    /// Numeric instrument identifier (`None` for unlisted symbols or segment queries).
+    #[serde(default)]
+    pub instrument: Option<u32>,
     /// Optional instrument symbol.
     #[serde(default)]
     pub symbol: Option<String>,
@@ -552,9 +547,9 @@ pub struct CandlesAnswer {
     /// Optional completeness flag.
     #[serde(default)]
     pub complete: Option<bool>,
-    /// Optional dropped-bar flag.
-    #[serde(default)]
-    pub dropped: Option<bool>,
+    /// Optional dropped trades count.
+    #[serde(default, with = "str_num::opt_u64_serde")]
+    pub dropped: Option<u64>,
     /// Optional run identifier.
     #[serde(default)]
     pub run_id: Option<String>,
@@ -965,5 +960,31 @@ mod tests {
             }
             other => panic!("expected Error::Api, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn rest_types_decode_live_server_shapes() {
+        let status_json = r#"{"runId":"r1","phase":"live","sealed":false,"history":{"dropped":"0","failed":null,"state":"ok","written":"10"}}"#;
+        let status: StatusAnswer = serde_json::from_str(status_json).unwrap();
+        assert_eq!(status.phase, "live");
+        assert!(status.history.is_some());
+
+        let marks_json = r#"{"marks":[{"instrument":0,"instSeq":"12","value":"1005.40","openInterest":null,"status":"Active"}],"feedSeq":"50","releaseT":"1000"}"#;
+        let marks: MarksAnswer = serde_json::from_str(marks_json).unwrap();
+        assert_eq!(marks.marks.len(), 1);
+        assert_eq!(marks.marks[0].event_t, None);
+        assert_eq!(marks.marks[0].status, Some(InstrumentStatus::Active));
+
+        let trades_json = r#"{"instrument":0,"trades":[{"tradeId":"99","price":"100540","qty":"5","takerSide":"bid"}],"feedSeq":"50","releaseT":"1000"}"#;
+        let trades: TradesAnswer = serde_json::from_str(trades_json).unwrap();
+        assert_eq!(trades.trades.len(), 1);
+        assert_eq!(trades.trades[0].taker_side, Side::Buy);
+        assert_eq!(trades.trades[0].inst_seq, None);
+        assert_eq!(trades.trades[0].event_t, None);
+
+        let candles_json = r#"{"instrument":null,"symbol":"XYZ-USDC","tf":"1m","bars":[],"older":false,"instSeq":"0","tradeId":"0","sinceT":"0","totalVolume":"0","totalPq":"0","dropped":"3","gaps":[]}"#;
+        let candles: CandlesAnswer = serde_json::from_str(candles_json).unwrap();
+        assert_eq!(candles.instrument, None);
+        assert_eq!(candles.dropped, Some(3));
     }
 }
