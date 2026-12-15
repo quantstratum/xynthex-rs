@@ -1,0 +1,1464 @@
+// SPDX-License-Identifier: MIT
+
+//! SBE Order Entry templates (`schemaId = 22617`, `version = 3`, templates
+//! `100..=129`) and async [`SbeOeClient`] over FIXP + SOFH + TLS
+//! (`xynthex.quantstratum.com:9879`).
+
+use std::fmt;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio_rustls::client::TlsStream;
+
+use crate::error::{Error, Result};
+use crate::sbe::codec::{
+    SBE_HEADER_LEN, SCHEMA_ID_APP, SCHEMA_ID_FIXP, SCHEMA_VERSION_APP, SOFH_ENCODING_SBE_LE,
+    SOFH_HEADER_LEN, SOFH_MAX_FRAME, SbeHeader, SbeReader, SbeWriter, encode_sofh,
+};
+use crate::sbe::fixp::{FixpMessage, FlowType};
+use crate::types::{
+    CashQuanta, CodMode, Dec128, Lots, OrderLookupBy, OrderType, Side, SignedLots, Ticks, Tif,
+    TriggerOp, TriggerSource, connect_tls,
+};
+
+/// Common 33-byte report header (`RPT_HDR`) present on account reports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReportHeader {
+    /// Per-account monotonic sequence number (`acctSeq@0`).
+    pub acct_seq: u64,
+    /// Core input sequence number (`seq@8`).
+    pub seq: u64,
+    /// Index within the core input's outputs (`index@16`).
+    pub index: u32,
+    /// Logical timestamp in nanoseconds (`t@20`).
+    pub t: u64,
+    /// Order session ID (`session@28`).
+    pub session: u32,
+    /// Whether this report was sent as part of a replay (`replayed@32`).
+    pub replayed: bool,
+}
+
+/// Common 87-byte order report header (`ORD_HDR`) extending [`ReportHeader`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OrderReportHeader {
+    /// Common 33-byte report header.
+    pub rpt: ReportHeader,
+    /// Exchange order ID (`orderId@33`).
+    pub order_id: u64,
+    /// Client order ID (`clOrdId@41`).
+    pub cl_ord_id: u64,
+    /// Numeric instrument ID (`instrument@49`).
+    pub instrument: u32,
+    /// Order side (`0` Buy, `1` Sell, `side@53`).
+    pub side: u8,
+    /// Cumulative filled quantity in lots (`cumQty@54`).
+    pub cum_qty: Lots,
+    /// Cumulative filled cash in quanta (`cumCash@62`).
+    pub cum_cash: CashQuanta,
+    /// Remaining open quantity in lots (`leaves@78`).
+    pub leaves: Lots,
+    /// Order status code (`0` New, `1` PartiallyFilled, `2` Filled, `3` Cancelled, `4` Rejected, `5` Replaced).
+    pub status: u8,
+}
+
+/// Parameters for [`encode_place_trigger`] and [`SbeOeClient::place_trigger`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SbePlaceTrigger {
+    /// Client order ID (`>= 1`).
+    pub cl_ord_id: u64,
+    /// Numeric instrument ID.
+    pub instrument: u32,
+    /// Side when triggered.
+    pub side: Side,
+    /// Quantity in lots.
+    pub qty: Lots,
+    /// Price source (`Last`, `Mark`, `Index`).
+    pub source: TriggerSource,
+    /// Comparison operator (`AtOrAbove`, `AtOrBelow`).
+    pub op: TriggerOp,
+    /// Trigger activation price in ticks.
+    pub level: Ticks,
+    /// Child order type (`Limit` or `Market`).
+    pub ord_type: OrderType,
+    /// Child limit price in ticks (`Ticks(0)` for market).
+    pub price: Ticks,
+    /// Child TIF (`Tif::Gtc` for market, ignored by server).
+    pub tif: Tif,
+    /// Reduce-only flag.
+    pub reduce_only: bool,
+    /// Optional OCO partner `clOrdId` (`0` if none).
+    pub oco: u64,
+}
+
+/// All SBE Order Entry templates (`100..=129`, Schema `22617`, Version `3`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SbeOeMessage {
+    /// Template `100`: Client credentials payload carried in FIXP Negotiate & Establish.
+    Credentials {
+        /// Numeric account ID.
+        account: u32,
+        /// Cancel-on-disconnect mode (`0` default, `1` on, `2` off).
+        cod: u8,
+        /// Ed25519 token or SBE secret.
+        secret: String,
+    },
+    /// Template `101`: New order request.
+    NewOrder {
+        /// Client order ID.
+        cl_ord_id: u64,
+        /// Instrument ID.
+        instrument: u32,
+        /// Side (`0` Buy, `1` Sell).
+        side: u8,
+        /// Quantity in lots.
+        qty: Lots,
+        /// Order type (`0` Limit, `1` Market).
+        ord_type: u8,
+        /// Limit price in ticks (`0` for market).
+        price: Ticks,
+        /// Time-in-force (`0` GTC, `1` IOC, `2` FOK).
+        tif: u8,
+    },
+    /// Template `102`: Cancel order request.
+    CancelOrder {
+        /// Lookup mode (`0` orderId, `1` clOrdId).
+        by: u8,
+        /// Exchange order ID.
+        order_id: u64,
+        /// Client order ID.
+        cl_ord_id: u64,
+    },
+    /// Template `103`: Replace order request.
+    ReplaceOrder {
+        /// Lookup mode (`0` orderId, `1` clOrdId).
+        by: u8,
+        /// Exchange order ID.
+        order_id: u64,
+        /// Client order ID.
+        cl_ord_id: u64,
+        /// New limit price in ticks.
+        price: Ticks,
+        /// New quantity in lots.
+        qty: Lots,
+    },
+    /// Template `104`: Account report replay request.
+    ReportReplayRequest {
+        /// Starting `acctSeq`.
+        from: u64,
+    },
+    /// Template `105`: Place conditional trigger request.
+    PlaceTrigger {
+        /// Client order ID.
+        cl_ord_id: u64,
+        /// Instrument ID.
+        instrument: u32,
+        /// Side (`0` Buy, `1` Sell).
+        side: u8,
+        /// Quantity in lots.
+        qty: Lots,
+        /// Source (`0` Last, `1` Mark, `2` Index).
+        source: u8,
+        /// Operator (`0` AtOrAbove, `1` AtOrBelow).
+        op: u8,
+        /// Trigger level in ticks.
+        level: Ticks,
+        /// Child order type (`0` Limit, `1` Market).
+        ord_type: u8,
+        /// Child limit price in ticks.
+        price: Ticks,
+        /// Child TIF (`0` GTC, `1` IOC, `2` FOK).
+        tif: u8,
+        /// Reduce-only flag.
+        reduce_only: bool,
+        /// OCO partner `clOrdId` (`0` if none).
+        oco: u64,
+    },
+    /// Template `106`: Cancel conditional trigger request.
+    CancelTrigger {
+        /// Client order ID of the trigger to cancel.
+        cl_ord_id: u64,
+    },
+    /// Template `110`: Session metadata pushed immediately after establishment.
+    SessionInfo {
+        /// Assigned session ID.
+        session: u32,
+        /// Authenticated account ID.
+        account: u32,
+        /// Effective cancel-on-disconnect flag.
+        cod: u8,
+        /// Cash decimals exponent.
+        cash_decimals: u32,
+        /// Base asset quantum (`Dec128`).
+        xyz_quantum: Dec128,
+    },
+    /// Template `111`: Order accepted report.
+    OrderAccepted {
+        /// Common order report header.
+        hdr: OrderReportHeader,
+        /// Request reference (FIXP inbound sequence number).
+        req_ref: u64,
+        /// Originating session ID.
+        req_session: u32,
+        /// Accepted limit price in ticks.
+        limit: Ticks,
+    },
+    /// Template `112`: Order rejected report.
+    OrderRejected {
+        /// Common order report header.
+        hdr: OrderReportHeader,
+        /// Request reference.
+        req_ref: u64,
+        /// Originating session ID.
+        req_session: u32,
+        /// Unified S1 reason code.
+        reason: u16,
+        /// Optional book sub-code.
+        sub_code: u16,
+        /// Optional rejection detail text.
+        text: String,
+    },
+    /// Template `113`: Execution fill report.
+    Fill {
+        /// Common order report header.
+        hdr: OrderReportHeader,
+        /// Exchange trade ID.
+        trade_id: u64,
+        /// Liquidity indicator (`0` Maker, `1` Taker).
+        liquidity: u8,
+        /// Fill price in ticks.
+        price: Ticks,
+        /// Fill quantity in lots.
+        qty: Lots,
+        /// Signed fee in cash quanta.
+        fee: CashQuanta,
+    },
+    /// Template `114`: Terminal order completion report.
+    OrderDone {
+        /// Common order report header.
+        hdr: OrderReportHeader,
+        /// Terminal state code.
+        terminal: u8,
+        /// Cancel reason code (`0..=9`).
+        cancel_reason: u8,
+    },
+    /// Template `115`: Order replaced report.
+    OrderReplaced {
+        /// Common order report header.
+        hdr: OrderReportHeader,
+        /// Request reference.
+        req_ref: u64,
+        /// Originating session ID.
+        req_session: u32,
+        /// New limit price in ticks.
+        price: Ticks,
+        /// New quantity in lots.
+        qty: Lots,
+    },
+    /// Template `116`: Replace rejected report.
+    ReplaceRejected {
+        /// Common order report header.
+        hdr: OrderReportHeader,
+        /// Request reference.
+        req_ref: u64,
+        /// Originating session ID.
+        req_session: u32,
+        /// Unified S1 reason code.
+        reason: u16,
+        /// Optional book sub-code.
+        sub_code: u16,
+    },
+    /// Template `117`: Cancel rejected report.
+    CancelRejected {
+        /// Common order report header.
+        hdr: OrderReportHeader,
+        /// Request reference.
+        req_ref: u64,
+        /// Originating session ID.
+        req_session: u32,
+        /// Unified S1 reason code.
+        reason: u16,
+    },
+    /// Template `118`: Edge-level pre-core rejection.
+    EdgeReject {
+        /// Rejected client template ID.
+        ref_template: u16,
+        /// Request reference.
+        req_ref: u64,
+        /// Client order ID (or `0`).
+        cl_ord_id: u64,
+        /// Exchange order ID (or `0`).
+        order_id: u64,
+        /// Unified S1 reason code.
+        reason: u16,
+        /// Rejection detail text.
+        text: String,
+    },
+    /// Template `119`: Replay gap notice.
+    ReplayGap {
+        /// Oldest available `acctSeq`.
+        oldest: u64,
+    },
+    /// Template `120`: Replay completion notice.
+    ReplayComplete {
+        /// Last `acctSeq` replayed.
+        through: u64,
+        /// Latest `acctSeq` on the account.
+        latest: u64,
+    },
+    /// Template `121`: Session closed report.
+    SessionClosed {
+        /// Common report header.
+        rpt: ReportHeader,
+        /// Close reason code (`0..=4`).
+        close_reason: u8,
+        /// Number of orders cancelled on close.
+        cancelled: u32,
+    },
+    /// Template `122`: Auto-deleveraging close report.
+    AdlClose {
+        /// Common report header.
+        rpt: ReportHeader,
+        /// Instrument ID.
+        instrument: u32,
+        /// Side (`0` Buy, `1` Sell).
+        side: u8,
+        /// Closed lots.
+        lots: Lots,
+        /// Resulting signed position in lots.
+        position: SignedLots,
+        /// Resulting cash delta in quanta.
+        cash: CashQuanta,
+        /// Whether closed at mark price.
+        at_mark: bool,
+    },
+    /// Template `123`: Liquidation status report.
+    LiquidationStatus {
+        /// Common report header.
+        rpt: ReportHeader,
+        /// Liquidation state code.
+        state: u8,
+        /// Liquidation outcome code (`0..=6`).
+        outcome: u8,
+    },
+    /// Template `124`: Exchange run ended notice on order entry.
+    OrderRunEnded {
+        /// Final feed sequence number.
+        feed_seq: u64,
+    },
+    /// Template `125`: Conditional trigger accepted.
+    TriggerAccepted {
+        /// Common report header.
+        rpt: ReportHeader,
+        /// Request reference.
+        req_ref: u64,
+        /// Originating session ID.
+        req_session: u32,
+        /// Exchange trigger ID.
+        trigger_id: u64,
+        /// Client order ID.
+        cl_ord_id: u64,
+        /// Instrument ID.
+        instrument: u32,
+        /// Side.
+        side: u8,
+        /// Quantity in lots.
+        qty: Lots,
+        /// Price source.
+        source: u8,
+        /// Comparison operator.
+        op: u8,
+        /// Trigger activation level in ticks.
+        level: Ticks,
+        /// Child order type.
+        ord_type: u8,
+        /// Child limit price in ticks.
+        price: Ticks,
+        /// Child TIF.
+        tif: u8,
+        /// Reduce-only flag.
+        reduce_only: bool,
+        /// OCO partner `clOrdId`.
+        oco: u64,
+    },
+    /// Template `126`: Conditional trigger rejected.
+    TriggerRejected {
+        /// Common report header.
+        rpt: ReportHeader,
+        /// Request reference.
+        req_ref: u64,
+        /// Originating session ID.
+        req_session: u32,
+        /// Client order ID.
+        cl_ord_id: u64,
+        /// Trigger reject reason code.
+        reason: u8,
+    },
+    /// Template `127`: Conditional trigger fired.
+    TriggerFired {
+        /// Common report header.
+        rpt: ReportHeader,
+        /// Exchange trigger ID.
+        trigger_id: u64,
+        /// Client order ID.
+        cl_ord_id: u64,
+        /// Fired quantity in lots.
+        qty: Lots,
+    },
+    /// Template `128`: Conditional trigger cancelled.
+    TriggerCancelled {
+        /// Common report header.
+        rpt: ReportHeader,
+        /// Request reference.
+        req_ref: u64,
+        /// Originating session ID.
+        req_session: u32,
+        /// Exchange trigger ID.
+        trigger_id: u64,
+        /// Trigger cancel reason code.
+        reason: u8,
+    },
+    /// Template `129`: Conditional trigger deferred.
+    TriggerDeferred {
+        /// Common report header.
+        rpt: ReportHeader,
+        /// Exchange trigger ID.
+        trigger_id: u64,
+    },
+}
+
+/// Inbound message received on an [`SbeOeClient`] connection (either FIXP session
+/// control or SBE Order Entry application message).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SbeOeInbound {
+    /// FIXP session message (`schemaId = 2748`).
+    Fixp(FixpMessage),
+    /// Xynthex SBE Order Entry message (`schemaId = 22617`).
+    App(SbeOeMessage),
+}
+
+/// Encodes `Credentials (100)` (block 5 + varString `secret`).
+///
+/// # Errors
+///
+/// Returns [`Error::Overflow`] if `secret.len() > u16::MAX`.
+pub fn encode_credentials(account: u32, cod: CodMode, secret: &str) -> Result<Vec<u8>> {
+    let mut w = SbeWriter::with_header(app_header(5, 100));
+    w.write_u32(account);
+    w.write_u8(cod.to_sbe());
+    w.write_var_bytes(secret.as_bytes())?;
+    Ok(w.into_bytes())
+}
+
+/// Encodes `NewOrder (101)` (block 39).
+#[must_use]
+pub fn encode_new_order(
+    cl_ord_id: u64,
+    instrument: u32,
+    side: Side,
+    qty: Lots,
+    ord_type: OrderType,
+    price: Ticks,
+    tif: Tif,
+) -> Vec<u8> {
+    let mut w = SbeWriter::with_header(app_header(39, 101));
+    w.write_u64(cl_ord_id);
+    w.write_u32(instrument);
+    w.write_u8(side.to_sbe());
+    w.write_u64(qty.as_u64());
+    w.write_u8(ord_type.to_sbe());
+    w.write_ticks128(price);
+    w.write_u8(tif.to_sbe());
+    w.into_bytes()
+}
+
+/// Encodes `CancelOrder (102)` (block 17).
+#[must_use]
+pub fn encode_cancel_order(by: OrderLookupBy, order_id: u64, cl_ord_id: u64) -> Vec<u8> {
+    let mut w = SbeWriter::with_header(app_header(17, 102));
+    w.write_u8(by.to_sbe());
+    w.write_u64(order_id);
+    w.write_u64(cl_ord_id);
+    w.into_bytes()
+}
+
+/// Encodes `ReplaceOrder (103)` (block 41).
+#[must_use]
+pub fn encode_replace_order(
+    by: OrderLookupBy,
+    order_id: u64,
+    cl_ord_id: u64,
+    price: Ticks,
+    qty: Lots,
+) -> Vec<u8> {
+    let mut w = SbeWriter::with_header(app_header(41, 103));
+    w.write_u8(by.to_sbe());
+    w.write_u64(order_id);
+    w.write_u64(cl_ord_id);
+    w.write_ticks128(price);
+    w.write_u64(qty.as_u64());
+    w.into_bytes()
+}
+
+/// Encodes `ReportReplayRequest (104)` (block 8).
+#[must_use]
+pub fn encode_report_replay_request(from: u64) -> Vec<u8> {
+    let mut w = SbeWriter::with_header(app_header(8, 104));
+    w.write_u64(from);
+    w.into_bytes()
+}
+
+/// Encodes `PlaceTrigger (105)` (block 66).
+#[must_use]
+pub fn encode_place_trigger(params: SbePlaceTrigger) -> Vec<u8> {
+    let mut w = SbeWriter::with_header(app_header(66, 105));
+    w.write_u64(params.cl_ord_id);
+    w.write_u32(params.instrument);
+    w.write_u8(params.side.to_sbe());
+    w.write_u64(params.qty.as_u64());
+    w.write_u8(params.source.to_sbe());
+    w.write_u8(params.op.to_sbe());
+    w.write_ticks128(params.level);
+    w.write_u8(params.ord_type.to_sbe());
+    w.write_ticks128(params.price);
+    w.write_u8(params.tif.to_sbe());
+    w.write_u8(u8::from(params.reduce_only));
+    w.write_u64(params.oco);
+    w.into_bytes()
+}
+
+/// Encodes `CancelTrigger (106)` (block 8).
+#[must_use]
+pub fn encode_cancel_trigger(cl_ord_id: u64) -> Vec<u8> {
+    let mut w = SbeWriter::with_header(app_header(8, 106));
+    w.write_u64(cl_ord_id);
+    w.into_bytes()
+}
+
+/// Decodes any SBE Order Entry template (`100..=129`, Schema `22617`) from raw SBE bytes.
+///
+/// # Errors
+///
+/// Returns [`Error::SbeCodec`] if `schemaId != 22617`, the template ID is unknown,
+/// or the payload is truncated.
+#[allow(clippy::too_many_lines)]
+pub fn decode_oe_message(payload: &[u8]) -> Result<SbeOeMessage> {
+    let hdr = SbeHeader::read_from(payload)?;
+    if hdr.schema_id != SCHEMA_ID_APP {
+        return Err(Error::SbeCodec(format!(
+            "invalid sbe-oe schema id: expected {SCHEMA_ID_APP}, got {}",
+            hdr.schema_id
+        )));
+    }
+    let block_end = SBE_HEADER_LEN
+        .checked_add(usize::from(hdr.block_length))
+        .ok_or(Error::Overflow("sbe-oe block end"))?;
+    let mut r = SbeReader::new(payload);
+    r.seek(SBE_HEADER_LEN)?;
+
+    match hdr.template_id {
+        100 => {
+            let account = r.read_u32()?;
+            let cod = r.read_u8()?;
+            r.seek(block_end)?;
+            let secret = r.read_var_string()?;
+            Ok(SbeOeMessage::Credentials {
+                account,
+                cod,
+                secret,
+            })
+        }
+        101 => {
+            let cl_ord_id = r.read_u64()?;
+            let instrument = r.read_u32()?;
+            let side = r.read_u8()?;
+            let qty = Lots(r.read_u64()?);
+            let ord_type = r.read_u8()?;
+            let price = r.read_ticks128()?;
+            let tif = r.read_u8()?;
+            Ok(SbeOeMessage::NewOrder {
+                cl_ord_id,
+                instrument,
+                side,
+                qty,
+                ord_type,
+                price,
+                tif,
+            })
+        }
+        102 => {
+            let by = r.read_u8()?;
+            let order_id = r.read_u64()?;
+            let cl_ord_id = r.read_u64()?;
+            Ok(SbeOeMessage::CancelOrder {
+                by,
+                order_id,
+                cl_ord_id,
+            })
+        }
+        103 => {
+            let by = r.read_u8()?;
+            let order_id = r.read_u64()?;
+            let cl_ord_id = r.read_u64()?;
+            let price = r.read_ticks128()?;
+            let qty = Lots(r.read_u64()?);
+            Ok(SbeOeMessage::ReplaceOrder {
+                by,
+                order_id,
+                cl_ord_id,
+                price,
+                qty,
+            })
+        }
+        104 => {
+            let from = r.read_u64()?;
+            Ok(SbeOeMessage::ReportReplayRequest { from })
+        }
+        105 => {
+            let cl_ord_id = r.read_u64()?;
+            let instrument = r.read_u32()?;
+            let side = r.read_u8()?;
+            let qty = Lots(r.read_u64()?);
+            let source = r.read_u8()?;
+            let op = r.read_u8()?;
+            let level = r.read_ticks128()?;
+            let ord_type = r.read_u8()?;
+            let price = r.read_ticks128()?;
+            let tif = r.read_u8()?;
+            let reduce_only = r.read_u8()? != 0;
+            let oco = r.read_u64()?;
+            Ok(SbeOeMessage::PlaceTrigger {
+                cl_ord_id,
+                instrument,
+                side,
+                qty,
+                source,
+                op,
+                level,
+                ord_type,
+                price,
+                tif,
+                reduce_only,
+                oco,
+            })
+        }
+        106 => {
+            let cl_ord_id = r.read_u64()?;
+            Ok(SbeOeMessage::CancelTrigger { cl_ord_id })
+        }
+        110 => {
+            let session = r.read_u32()?;
+            let account = r.read_u32()?;
+            let cod = r.read_u8()?;
+            let cash_decimals = r.read_u32()?;
+            let xyz_quantum = r.read_dec128()?;
+            Ok(SbeOeMessage::SessionInfo {
+                session,
+                account,
+                cod,
+                cash_decimals,
+                xyz_quantum,
+            })
+        }
+        111 => {
+            let ord_hdr = read_order_header(&mut r)?;
+            let req_ref = r.read_u64()?;
+            let req_session = r.read_u32()?;
+            let limit = r.read_ticks128()?;
+            Ok(SbeOeMessage::OrderAccepted {
+                hdr: ord_hdr,
+                req_ref,
+                req_session,
+                limit,
+            })
+        }
+        112 => {
+            let ord_hdr = read_order_header(&mut r)?;
+            let req_ref = r.read_u64()?;
+            let req_session = r.read_u32()?;
+            let reason = r.read_u16()?;
+            let sub_code = r.read_u16()?;
+            r.seek(block_end)?;
+            let text = r.read_var_string()?;
+            Ok(SbeOeMessage::OrderRejected {
+                hdr: ord_hdr,
+                req_ref,
+                req_session,
+                reason,
+                sub_code,
+                text,
+            })
+        }
+        113 => {
+            let ord_hdr = read_order_header(&mut r)?;
+            let trade_id = r.read_u64()?;
+            let liquidity = r.read_u8()?;
+            let price = r.read_ticks128()?;
+            let qty = Lots(r.read_u64()?);
+            let fee = r.read_quanta128()?;
+            Ok(SbeOeMessage::Fill {
+                hdr: ord_hdr,
+                trade_id,
+                liquidity,
+                price,
+                qty,
+                fee,
+            })
+        }
+        114 => {
+            let ord_hdr = read_order_header(&mut r)?;
+            let terminal = r.read_u8()?;
+            let cancel_reason = r.read_u8()?;
+            Ok(SbeOeMessage::OrderDone {
+                hdr: ord_hdr,
+                terminal,
+                cancel_reason,
+            })
+        }
+        115 => {
+            let ord_hdr = read_order_header(&mut r)?;
+            let req_ref = r.read_u64()?;
+            let req_session = r.read_u32()?;
+            let price = r.read_ticks128()?;
+            let qty = Lots(r.read_u64()?);
+            Ok(SbeOeMessage::OrderReplaced {
+                hdr: ord_hdr,
+                req_ref,
+                req_session,
+                price,
+                qty,
+            })
+        }
+        116 => {
+            let ord_hdr = read_order_header(&mut r)?;
+            let req_ref = r.read_u64()?;
+            let req_session = r.read_u32()?;
+            let reason = r.read_u16()?;
+            let sub_code = r.read_u16()?;
+            Ok(SbeOeMessage::ReplaceRejected {
+                hdr: ord_hdr,
+                req_ref,
+                req_session,
+                reason,
+                sub_code,
+            })
+        }
+        117 => {
+            let ord_hdr = read_order_header(&mut r)?;
+            let req_ref = r.read_u64()?;
+            let req_session = r.read_u32()?;
+            let reason = r.read_u16()?;
+            Ok(SbeOeMessage::CancelRejected {
+                hdr: ord_hdr,
+                req_ref,
+                req_session,
+                reason,
+            })
+        }
+        118 => {
+            let ref_template = r.read_u16()?;
+            let req_ref = r.read_u64()?;
+            let cl_ord_id = r.read_u64()?;
+            let order_id = r.read_u64()?;
+            let reason = r.read_u16()?;
+            r.seek(block_end)?;
+            let text = r.read_var_string()?;
+            Ok(SbeOeMessage::EdgeReject {
+                ref_template,
+                req_ref,
+                cl_ord_id,
+                order_id,
+                reason,
+                text,
+            })
+        }
+        119 => {
+            let oldest = r.read_u64()?;
+            Ok(SbeOeMessage::ReplayGap { oldest })
+        }
+        120 => {
+            let through = r.read_u64()?;
+            let latest = r.read_u64()?;
+            Ok(SbeOeMessage::ReplayComplete { through, latest })
+        }
+        121 => {
+            let rpt = read_report_header(&mut r)?;
+            let close_reason = r.read_u8()?;
+            let cancelled = r.read_u32()?;
+            Ok(SbeOeMessage::SessionClosed {
+                rpt,
+                close_reason,
+                cancelled,
+            })
+        }
+        122 => {
+            let rpt = read_report_header(&mut r)?;
+            let instrument = r.read_u32()?;
+            let side = r.read_u8()?;
+            let lots = Lots(r.read_u64()?);
+            let position = SignedLots(r.read_i64()?);
+            let cash = r.read_quanta128()?;
+            let at_mark = r.read_u8()? != 0;
+            Ok(SbeOeMessage::AdlClose {
+                rpt,
+                instrument,
+                side,
+                lots,
+                position,
+                cash,
+                at_mark,
+            })
+        }
+        123 => {
+            let rpt = read_report_header(&mut r)?;
+            let state = r.read_u8()?;
+            let outcome = r.read_u8()?;
+            Ok(SbeOeMessage::LiquidationStatus {
+                rpt,
+                state,
+                outcome,
+            })
+        }
+        124 => {
+            let feed_seq = r.read_u64()?;
+            Ok(SbeOeMessage::OrderRunEnded { feed_seq })
+        }
+        125 => {
+            let rpt = read_report_header(&mut r)?;
+            let req_ref = r.read_u64()?;
+            let req_session = r.read_u32()?;
+            let trigger_id = r.read_u64()?;
+            let cl_ord_id = r.read_u64()?;
+            let instrument = r.read_u32()?;
+            let side = r.read_u8()?;
+            let qty = Lots(r.read_u64()?);
+            let source = r.read_u8()?;
+            let op = r.read_u8()?;
+            let level = r.read_ticks128()?;
+            let ord_type = r.read_u8()?;
+            let price = r.read_ticks128()?;
+            let tif = r.read_u8()?;
+            let reduce_only = r.read_u8()? != 0;
+            let oco = r.read_u64()?;
+            Ok(SbeOeMessage::TriggerAccepted {
+                rpt,
+                req_ref,
+                req_session,
+                trigger_id,
+                cl_ord_id,
+                instrument,
+                side,
+                qty,
+                source,
+                op,
+                level,
+                ord_type,
+                price,
+                tif,
+                reduce_only,
+                oco,
+            })
+        }
+        126 => {
+            let rpt = read_report_header(&mut r)?;
+            let req_ref = r.read_u64()?;
+            let req_session = r.read_u32()?;
+            let cl_ord_id = r.read_u64()?;
+            let reason = r.read_u8()?;
+            Ok(SbeOeMessage::TriggerRejected {
+                rpt,
+                req_ref,
+                req_session,
+                cl_ord_id,
+                reason,
+            })
+        }
+        127 => {
+            let rpt = read_report_header(&mut r)?;
+            let trigger_id = r.read_u64()?;
+            let cl_ord_id = r.read_u64()?;
+            let qty = Lots(r.read_u64()?);
+            Ok(SbeOeMessage::TriggerFired {
+                rpt,
+                trigger_id,
+                cl_ord_id,
+                qty,
+            })
+        }
+        128 => {
+            let rpt = read_report_header(&mut r)?;
+            let req_ref = r.read_u64()?;
+            let req_session = r.read_u32()?;
+            let trigger_id = r.read_u64()?;
+            let reason = r.read_u8()?;
+            Ok(SbeOeMessage::TriggerCancelled {
+                rpt,
+                req_ref,
+                req_session,
+                trigger_id,
+                reason,
+            })
+        }
+        129 => {
+            let rpt = read_report_header(&mut r)?;
+            let trigger_id = r.read_u64()?;
+            Ok(SbeOeMessage::TriggerDeferred { rpt, trigger_id })
+        }
+        other => Err(Error::SbeCodec(format!(
+            "unknown sbe-oe template id: {other}"
+        ))),
+    }
+}
+
+/// Decodes an inbound SOFH payload into either a FIXP session message (`schemaId = 2748`)
+/// or an SBE Order Entry message (`schemaId = 22617`).
+///
+/// # Errors
+///
+/// Returns [`Error::SbeCodec`] if the header or payload is invalid.
+pub fn decode_oe_inbound(payload: &[u8]) -> Result<SbeOeInbound> {
+    let hdr = SbeHeader::read_from(payload)?;
+    match hdr.schema_id {
+        SCHEMA_ID_FIXP => Ok(SbeOeInbound::Fixp(FixpMessage::decode(payload)?)),
+        SCHEMA_ID_APP => Ok(SbeOeInbound::App(decode_oe_message(payload)?)),
+        other => Err(Error::SbeCodec(format!(
+            "unexpected sbe-oe schema id: {other}"
+        ))),
+    }
+}
+
+fn read_report_header(r: &mut SbeReader<'_>) -> Result<ReportHeader> {
+    let acct_seq = r.read_u64()?;
+    let seq = r.read_u64()?;
+    let index = r.read_u32()?;
+    let t = r.read_u64()?;
+    let session = r.read_u32()?;
+    let replayed = r.read_u8()? != 0;
+    Ok(ReportHeader {
+        acct_seq,
+        seq,
+        index,
+        t,
+        session,
+        replayed,
+    })
+}
+
+fn read_order_header(r: &mut SbeReader<'_>) -> Result<OrderReportHeader> {
+    let rpt = read_report_header(r)?;
+    let order_id = r.read_u64()?;
+    let cl_ord_id = r.read_u64()?;
+    let instrument = r.read_u32()?;
+    let side = r.read_u8()?;
+    let cum_qty = Lots(r.read_u64()?);
+    let cum_cash = r.read_quanta128()?;
+    let leaves = Lots(r.read_u64()?);
+    let status = r.read_u8()?;
+    Ok(OrderReportHeader {
+        rpt,
+        order_id,
+        cl_ord_id,
+        instrument,
+        side,
+        cum_qty,
+        cum_cash,
+        leaves,
+        status,
+    })
+}
+
+#[inline]
+const fn app_header(block_length: u16, template_id: u16) -> SbeHeader {
+    SbeHeader {
+        block_length,
+        template_id,
+        schema_id: SCHEMA_ID_APP,
+        version: SCHEMA_VERSION_APP,
+    }
+}
+
+/// Async SBE Order Entry client over FIXP + SOFH + TLS (`xynthex.quantstratum.com:9879`).
+pub struct SbeOeClient {
+    stream: TlsStream<TcpStream>,
+    session_id: [u8; 16],
+    next_seq_no: u64,
+    keepalive_ms: u32,
+}
+
+impl fmt::Debug for SbeOeClient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SbeOeClient")
+            .field("session_id", &self.session_id)
+            .field("next_seq_no", &self.next_seq_no)
+            .field("keepalive_ms", &self.keepalive_ms)
+            .finish_non_exhaustive()
+    }
+}
+
+impl SbeOeClient {
+    /// Connects over TLS to `host:port`, executes the full FIXP `Negotiate -> Establish`
+    /// handshake using embedded SBE `Credentials (100)`, and returns an established client.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Io`], [`Error::Tls`], [`Error::SbeCodec`], [`Error::FixpReject`],
+    /// or [`Error::ConnectionClosed`].
+    pub async fn connect(
+        host: &str,
+        port: u16,
+        account_id: u32,
+        token: &str,
+        cod: CodMode,
+        keepalive_ms: u32,
+    ) -> Result<Self> {
+        let mut stream = connect_tls(host, port).await?;
+        let now_ns = unix_nanos_now();
+        let session_id = derive_session_id(account_id, now_ns);
+        let creds = encode_credentials(account_id, cod, token)?;
+
+        // 1. FIXP Negotiate
+        let negotiate = FixpMessage::Negotiate {
+            session_id,
+            timestamp: now_ns,
+            client_flow: FlowType::Idempotent.to_wire(),
+            credentials: creds.clone(),
+        };
+        send_sofh(&mut stream, &negotiate.encode()?).await?;
+
+        let neg_reply = read_sofh(&mut stream).await?;
+        match FixpMessage::decode(&neg_reply)? {
+            FixpMessage::NegotiationResponse { .. } => {}
+            FixpMessage::NegotiationReject { code, reason, .. } => {
+                return Err(Error::FixpReject { code, reason });
+            }
+            other => {
+                return Err(Error::SbeCodec(format!(
+                    "expected NegotiationResponse, got {other:?}"
+                )));
+            }
+        }
+
+        // 2. FIXP Establish
+        let establish = FixpMessage::Establish {
+            session_id,
+            timestamp: unix_nanos_now(),
+            keepalive_interval: keepalive_ms,
+            next_seq_no: 1,
+            credentials: creds,
+        };
+        send_sofh(&mut stream, &establish.encode()?).await?;
+
+        let est_reply = read_sofh(&mut stream).await?;
+        match FixpMessage::decode(&est_reply)? {
+            FixpMessage::EstablishmentAck {
+                keepalive_interval, ..
+            } => Ok(Self {
+                stream,
+                session_id,
+                next_seq_no: 1,
+                keepalive_ms: keepalive_interval,
+            }),
+            FixpMessage::EstablishmentReject { code, reason, .. } => {
+                Err(Error::FixpReject { code, reason })
+            }
+            other => Err(Error::SbeCodec(format!(
+                "expected EstablishmentAck, got {other:?}"
+            ))),
+        }
+    }
+
+    /// Returns the 16-byte FIXP session UUID.
+    #[must_use]
+    pub const fn session_id(&self) -> [u8; 16] {
+        self.session_id
+    }
+
+    /// Returns the negotiated server keepalive interval in milliseconds.
+    #[must_use]
+    pub const fn keepalive_ms(&self) -> u32 {
+        self.keepalive_ms
+    }
+
+    /// Sends a `NewOrder (101)` message wrapped in SOFH.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Io`], [`Error::SbeCodec`], or [`Error::Overflow`].
+    #[allow(clippy::too_many_arguments)]
+    pub async fn new_order(
+        &mut self,
+        cl_ord_id: u64,
+        instrument: u32,
+        side: Side,
+        qty: Lots,
+        ord_type: OrderType,
+        price: Ticks,
+        tif: Tif,
+    ) -> Result<()> {
+        let payload = encode_new_order(cl_ord_id, instrument, side, qty, ord_type, price, tif);
+        self.send_app(&payload).await
+    }
+
+    /// Sends a `CancelOrder (102)` message wrapped in SOFH.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Io`], [`Error::SbeCodec`], or [`Error::Overflow`].
+    pub async fn cancel_order(
+        &mut self,
+        by: OrderLookupBy,
+        order_id: u64,
+        cl_ord_id: u64,
+    ) -> Result<()> {
+        let payload = encode_cancel_order(by, order_id, cl_ord_id);
+        self.send_app(&payload).await
+    }
+
+    /// Sends a `ReplaceOrder (103)` message wrapped in SOFH.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Io`], [`Error::SbeCodec`], or [`Error::Overflow`].
+    pub async fn replace_order(
+        &mut self,
+        by: OrderLookupBy,
+        order_id: u64,
+        cl_ord_id: u64,
+        price: Ticks,
+        qty: Lots,
+    ) -> Result<()> {
+        let payload = encode_replace_order(by, order_id, cl_ord_id, price, qty);
+        self.send_app(&payload).await
+    }
+
+    /// Sends a `ReportReplayRequest (104)` message wrapped in SOFH.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Io`], [`Error::SbeCodec`], or [`Error::Overflow`].
+    pub async fn report_replay_request(&mut self, from: u64) -> Result<()> {
+        let payload = encode_report_replay_request(from);
+        self.send_app(&payload).await
+    }
+
+    /// Sends a `PlaceTrigger (105)` message wrapped in SOFH.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Io`], [`Error::SbeCodec`], or [`Error::Overflow`].
+    pub async fn place_trigger(&mut self, params: SbePlaceTrigger) -> Result<()> {
+        let payload = encode_place_trigger(params);
+        self.send_app(&payload).await
+    }
+
+    /// Sends a `CancelTrigger (106)` message wrapped in SOFH.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Io`], [`Error::SbeCodec`], or [`Error::Overflow`].
+    pub async fn cancel_trigger(&mut self, cl_ord_id: u64) -> Result<()> {
+        let payload = encode_cancel_trigger(cl_ord_id);
+        self.send_app(&payload).await
+    }
+
+    /// Sends a FIXP `Sequence (8)` keepalive with the current `next_seq_no`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Io`] or [`Error::SbeCodec`].
+    pub async fn send_sequence_heartbeat(&mut self) -> Result<()> {
+        let msg = FixpMessage::Sequence {
+            next_seq_no: self.next_seq_no,
+        };
+        send_sofh(&mut self.stream, &msg.encode()?).await
+    }
+
+    /// Sends a FIXP `Terminate (14)` frame to close the session gracefully.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Io`] or [`Error::SbeCodec`].
+    pub async fn terminate(&mut self, reason: &str) -> Result<()> {
+        let msg = FixpMessage::Terminate {
+            session_id: self.session_id,
+            code: 0,
+            reason: reason.to_owned(),
+        };
+        send_sofh(&mut self.stream, &msg.encode()?).await
+    }
+
+    /// Reads and decodes the next SOFH-framed FIXP or SBE-OE message.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::ConnectionClosed`], [`Error::Io`], or [`Error::SbeCodec`].
+    pub async fn next_message(&mut self) -> Result<SbeOeInbound> {
+        let payload = read_sofh(&mut self.stream).await?;
+        decode_oe_inbound(&payload)
+    }
+
+    async fn send_app(&mut self, payload: &[u8]) -> Result<()> {
+        let next = self
+            .next_seq_no
+            .checked_add(1)
+            .ok_or(Error::Overflow("fixp next_seq_no"))?;
+        send_sofh(&mut self.stream, payload).await?;
+        self.next_seq_no = next;
+        Ok(())
+    }
+}
+
+async fn send_sofh(stream: &mut TlsStream<TcpStream>, payload: &[u8]) -> Result<()> {
+    let framed = encode_sofh(payload)?;
+    stream.write_all(&framed).await?;
+    stream.flush().await?;
+    Ok(())
+}
+
+async fn read_sofh(stream: &mut TlsStream<TcpStream>) -> Result<Vec<u8>> {
+    let mut hdr = [0u8; SOFH_HEADER_LEN];
+    match stream.read_exact(&mut hdr).await {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+            return Err(Error::ConnectionClosed);
+        }
+        Err(e) => return Err(Error::Io(e)),
+    }
+    let total = usize::try_from(u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]))
+        .map_err(|_| Error::Overflow("sofh total len"))?;
+    let encoding = u16::from_be_bytes([hdr[4], hdr[5]]);
+    if encoding != SOFH_ENCODING_SBE_LE {
+        return Err(Error::SbeCodec(format!(
+            "unexpected sofh encoding 0x{encoding:04X}"
+        )));
+    }
+    if !(SOFH_HEADER_LEN..=SOFH_MAX_FRAME).contains(&total) {
+        return Err(Error::SbeCodec(format!("invalid sofh length {total}")));
+    }
+    let payload_len = total
+        .checked_sub(SOFH_HEADER_LEN)
+        .ok_or(Error::Overflow("sofh payload len"))?;
+    let mut payload = vec![0u8; payload_len];
+    match stream.read_exact(&mut payload).await {
+        Ok(_) => Ok(payload),
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Err(Error::ConnectionClosed),
+        Err(e) => Err(Error::Io(e)),
+    }
+}
+
+fn unix_nanos_now() -> u64 {
+    let dur = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    u64::try_from(dur.as_nanos()).unwrap_or(u64::MAX)
+}
+
+fn derive_session_id(account_id: u32, now_ns: u64) -> [u8; 16] {
+    let mut out = [0u8; 16];
+    let acc = account_id.to_be_bytes();
+    let ts = now_ns.to_be_bytes();
+    let pid = std::process::id().to_be_bytes();
+    out[0] = acc[0];
+    out[1] = acc[1];
+    out[2] = acc[2];
+    out[3] = acc[3];
+    out[4] = pid[0];
+    out[5] = pid[1];
+    out[6] = (pid[2] & 0x0F) | 0x40; // UUID v4 marker
+    out[7] = pid[3];
+    out[8] = (ts[0] & 0x3F) | 0x80; // RFC 4122 variant
+    out[9] = ts[1];
+    out[10] = ts[2];
+    out[11] = ts[3];
+    out[12] = ts[4];
+    out[13] = ts[5];
+    out[14] = ts[6];
+    out[15] = ts[7];
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sbe_oe_client_requests_encode_exact_block_lengths_and_round_trip() {
+        let creds = encode_credentials(42, CodMode::On, "tok.sig").unwrap();
+        let ch = SbeHeader::read_from(&creds).unwrap();
+        assert_eq!(ch.template_id, 100);
+        assert_eq!(ch.block_length, 5);
+        assert_eq!(
+            decode_oe_message(&creds).unwrap(),
+            SbeOeMessage::Credentials {
+                account: 42,
+                cod: 1,
+                secret: "tok.sig".to_owned(),
+            }
+        );
+
+        let no = encode_new_order(
+            1001,
+            7,
+            Side::Buy,
+            Lots(25),
+            OrderType::Limit,
+            Ticks(50_000),
+            Tif::Gtc,
+        );
+        assert_eq!(no.len(), 8 + 39);
+        assert_eq!(
+            decode_oe_message(&no).unwrap(),
+            SbeOeMessage::NewOrder {
+                cl_ord_id: 1001,
+                instrument: 7,
+                side: 0,
+                qty: Lots(25),
+                ord_type: 0,
+                price: Ticks(50_000),
+                tif: 0,
+            }
+        );
+
+        let co = encode_cancel_order(OrderLookupBy::OrderId, 900, 0);
+        assert_eq!(co.len(), 8 + 17);
+        assert_eq!(
+            decode_oe_message(&co).unwrap(),
+            SbeOeMessage::CancelOrder {
+                by: 0,
+                order_id: 900,
+                cl_ord_id: 0,
+            }
+        );
+
+        let ro = encode_replace_order(OrderLookupBy::ClOrdId, 0, 1001, Ticks(50_100), Lots(30));
+        assert_eq!(ro.len(), 8 + 41);
+        assert_eq!(
+            decode_oe_message(&ro).unwrap(),
+            SbeOeMessage::ReplaceOrder {
+                by: 1,
+                order_id: 0,
+                cl_ord_id: 1001,
+                price: Ticks(50_100),
+                qty: Lots(30),
+            }
+        );
+
+        let rr = encode_report_replay_request(12);
+        assert_eq!(rr.len(), 8 + 8);
+        assert_eq!(
+            decode_oe_message(&rr).unwrap(),
+            SbeOeMessage::ReportReplayRequest { from: 12 }
+        );
+
+        let pt = encode_place_trigger(SbePlaceTrigger {
+            cl_ord_id: 2001,
+            instrument: 7,
+            side: Side::Sell,
+            qty: Lots(10),
+            source: TriggerSource::Mark,
+            op: TriggerOp::AtOrBelow,
+            level: Ticks(45_000),
+            ord_type: OrderType::Market,
+            price: Ticks(0),
+            tif: Tif::Gtc,
+            reduce_only: true,
+            oco: 2002,
+        });
+        assert_eq!(pt.len(), 8 + 66);
+        assert_eq!(
+            decode_oe_message(&pt).unwrap(),
+            SbeOeMessage::PlaceTrigger {
+                cl_ord_id: 2001,
+                instrument: 7,
+                side: 1,
+                qty: Lots(10),
+                source: 1,
+                op: 1,
+                level: Ticks(45_000),
+                ord_type: 1,
+                price: Ticks(0),
+                tif: 0,
+                reduce_only: true,
+                oco: 2002,
+            }
+        );
+
+        let ct = encode_cancel_trigger(2001);
+        assert_eq!(ct.len(), 8 + 8);
+        assert_eq!(
+            decode_oe_message(&ct).unwrap(),
+            SbeOeMessage::CancelTrigger { cl_ord_id: 2001 }
+        );
+    }
+
+    #[test]
+    fn sbe_oe_fill_and_session_info_decode_exact_offsets() {
+        // Template 110: SessionInfo (blockLength = 30)
+        let mut sw = SbeWriter::with_header(app_header(30, 110));
+        sw.write_u32(5);
+        sw.write_u32(42);
+        sw.write_u8(1);
+        sw.write_u32(6);
+        sw.write_dec128(Dec128::from_parts(1, 3));
+        let si_bytes = sw.into_bytes();
+        assert_eq!(si_bytes.len(), 8 + 30);
+        assert_eq!(
+            decode_oe_message(&si_bytes).unwrap(),
+            SbeOeMessage::SessionInfo {
+                session: 5,
+                account: 42,
+                cod: 1,
+                cash_decimals: 6,
+                xyz_quantum: Dec128::from_parts(1, 3),
+            }
+        );
+
+        // Template 113: Fill (blockLength = 136)
+        let mut fw = SbeWriter::with_header(app_header(136, 113));
+        // RPT_HDR (33B)
+        fw.write_u64(10); // acctSeq@0
+        fw.write_u64(20); // seq@8
+        fw.write_u32(1); // index@16
+        fw.write_u64(999); // t@20
+        fw.write_u32(5); // session@28
+        fw.write_u8(0); // replayed@32
+        // ORD_HDR tail (54B)
+        fw.write_u64(500); // orderId@33
+        fw.write_u64(1001); // clOrdId@41
+        fw.write_u32(7); // instrument@49
+        fw.write_u8(0); // side@53
+        fw.write_u64(10); // cumQty@54
+        fw.write_quanta128(CashQuanta(1_000_000)); // cumCash@62
+        fw.write_u64(0); // leaves@78
+        fw.write_u8(2); // status@86 (Filled)
+        // Fill fields (49B)
+        fw.write_u64(777); // tradeId@87
+        fw.write_u8(1); // liquidity@95 (Taker)
+        fw.write_ticks128(Ticks(10_000)); // price@96
+        fw.write_u64(10); // qty@112
+        fw.write_quanta128(CashQuanta(-500)); // fee@120
+        let fill_bytes = fw.into_bytes();
+        assert_eq!(fill_bytes.len(), 8 + 136);
+        match decode_oe_message(&fill_bytes).unwrap() {
+            SbeOeMessage::Fill {
+                hdr,
+                trade_id,
+                liquidity,
+                price,
+                qty,
+                fee,
+            } => {
+                assert_eq!(hdr.rpt.acct_seq, 10);
+                assert_eq!(hdr.order_id, 500);
+                assert_eq!(hdr.cum_cash, CashQuanta(1_000_000));
+                assert_eq!(trade_id, 777);
+                assert_eq!(liquidity, 1);
+                assert_eq!(price, Ticks(10_000));
+                assert_eq!(qty, Lots(10));
+                assert_eq!(fee, CashQuanta(-500));
+            }
+            other => panic!("expected Fill, got {other:?}"),
+        }
+    }
+}

@@ -1,0 +1,1021 @@
+// SPDX-License-Identifier: MIT
+
+//! Core fixed-point numeric units, unified S1 reason codes, protocol enums,
+//! serde string-integer helpers, and client configuration.
+
+use std::fmt;
+use std::sync::Arc;
+use std::time::Duration;
+
+use rustls::ClientConfig as RustlsClientConfig;
+use rustls::RootCertStore;
+use rustls::pki_types::ServerName;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use tokio::net::TcpStream;
+use tokio_rustls::TlsConnector;
+use tokio_rustls::client::TlsStream;
+
+use crate::error::{Error, Result};
+
+/// Default REST origin for the live Xynthex exchange.
+pub const DEFAULT_REST_ORIGIN: &str = "https://xynthex.quantstratum.com";
+
+/// Default WebSocket URL for the live Xynthex exchange.
+pub const DEFAULT_WS_URL: &str = "wss://xynthex.quantstratum.com/ws";
+
+/// Default hostname for TLS TCP gateways (FIX 4.4, SBE-OE, SBE-MD).
+pub const DEFAULT_HOST: &str = "xynthex.quantstratum.com";
+
+/// Default FIX 4.4 TLS port.
+pub const DEFAULT_FIX_PORT: u16 = 9878;
+
+/// Default SBE Order Entry (FIXP) TLS port.
+pub const DEFAULT_SBE_OE_PORT: u16 = 9879;
+
+/// Default SBE Market Data TLS port.
+pub const DEFAULT_SBE_MD_PORT: u16 = 9880;
+
+/// Price in integer ticks (`price = ticks * tick`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub struct Ticks(pub u128);
+
+impl Ticks {
+    /// Returns the raw integer tick count.
+    #[must_use]
+    #[inline]
+    pub const fn as_u128(self) -> u128 {
+        self.0
+    }
+}
+
+impl fmt::Display for Ticks {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl Serialize for Ticks {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.0.to_string())
+    }
+}
+
+impl<'de> Deserialize<'de> for Ticks {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        let s = String::deserialize(deserializer)?;
+        let v = s.parse::<u128>().map_err(serde::de::Error::custom)?;
+        Ok(Self(v))
+    }
+}
+
+/// Quantity in integer lots (`qty = lots * lot`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub struct Lots(pub u64);
+
+impl Lots {
+    /// Returns the raw integer lot count.
+    #[must_use]
+    #[inline]
+    pub const fn as_u64(self) -> u64 {
+        self.0
+    }
+}
+
+impl fmt::Display for Lots {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl Serialize for Lots {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.0.to_string())
+    }
+}
+
+impl<'de> Deserialize<'de> for Lots {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        let s = String::deserialize(deserializer)?;
+        let v = s.parse::<u64>().map_err(serde::de::Error::custom)?;
+        Ok(Self(v))
+    }
+}
+
+/// Signed position quantity in integer lots.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub struct SignedLots(pub i64);
+
+impl SignedLots {
+    /// Returns the raw signed integer lot count.
+    #[must_use]
+    #[inline]
+    pub const fn as_i64(self) -> i64 {
+        self.0
+    }
+}
+
+impl fmt::Display for SignedLots {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl Serialize for SignedLots {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.0.to_string())
+    }
+}
+
+impl<'de> Deserialize<'de> for SignedLots {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        let s = String::deserialize(deserializer)?;
+        let v = s.parse::<i64>().map_err(serde::de::Error::custom)?;
+        Ok(Self(v))
+    }
+}
+
+/// Signed cash amount in integer cash quanta (`10^-cashDecimals` USDC).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub struct CashQuanta(pub i128);
+
+impl CashQuanta {
+    /// Returns the raw signed cash quanta integer.
+    #[must_use]
+    #[inline]
+    pub const fn as_i128(self) -> i128 {
+        self.0
+    }
+}
+
+impl fmt::Display for CashQuanta {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
+impl Serialize for CashQuanta {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.0.to_string())
+    }
+}
+
+impl<'de> Deserialize<'de> for CashQuanta {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        let s = String::deserialize(deserializer)?;
+        let v = s.parse::<i128>().map_err(serde::de::Error::custom)?;
+        Ok(Self(v))
+    }
+}
+
+/// Exact 128-bit scaled decimal composite used by Xynthex SBE (`lo: u64`, `hi: i64`, `scale: u8`).
+///
+/// The exact value represented is `mantissa * 10^(-scale)` where
+/// `mantissa = ((hi as i128) << 64) | (lo as u128 as i128)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct Dec128 {
+    /// Low 64 bits of the signed 128-bit mantissa.
+    pub lo: u64,
+    /// High 64 bits (signed) of the 128-bit mantissa.
+    pub hi: i64,
+    /// Number of base-10 fractional digits.
+    pub scale: u8,
+}
+
+impl Dec128 {
+    /// Constructs a [`Dec128`] from a signed 128-bit mantissa and base-10 scale.
+    #[must_use]
+    #[inline]
+    pub const fn from_parts(mantissa: i128, scale: u8) -> Self {
+        let bits = mantissa.to_le_bytes();
+        let lo = u64::from_le_bytes([
+            bits[0], bits[1], bits[2], bits[3], bits[4], bits[5], bits[6], bits[7],
+        ]);
+        let hi = i64::from_le_bytes([
+            bits[8], bits[9], bits[10], bits[11], bits[12], bits[13], bits[14], bits[15],
+        ]);
+        Self { lo, hi, scale }
+    }
+
+    /// Returns the combined signed 128-bit mantissa.
+    #[must_use]
+    #[inline]
+    pub const fn mantissa(self) -> i128 {
+        let lo_bytes = self.lo.to_le_bytes();
+        let hi_bytes = self.hi.to_le_bytes();
+        i128::from_le_bytes([
+            lo_bytes[0],
+            lo_bytes[1],
+            lo_bytes[2],
+            lo_bytes[3],
+            lo_bytes[4],
+            lo_bytes[5],
+            lo_bytes[6],
+            lo_bytes[7],
+            hi_bytes[0],
+            hi_bytes[1],
+            hi_bytes[2],
+            hi_bytes[3],
+            hi_bytes[4],
+            hi_bytes[5],
+            hi_bytes[6],
+            hi_bytes[7],
+        ])
+    }
+}
+
+impl fmt::Display for Dec128 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mantissa = self.mantissa();
+        let scale = usize::from(self.scale);
+        if scale == 0 {
+            return write!(f, "{mantissa}");
+        }
+        let negative = mantissa < 0;
+        let abs = mantissa.unsigned_abs().to_string();
+        if negative {
+            f.write_str("-")?;
+        }
+        if abs.len() <= scale {
+            f.write_str("0.")?;
+            for _ in 0..(scale.saturating_sub(abs.len())) {
+                f.write_str("0")?;
+            }
+            f.write_str(&abs)
+        } else {
+            let split = abs.len().saturating_sub(scale);
+            let (int_part, frac_part) = abs.split_at(split);
+            write!(f, "{int_part}.{frac_part}")
+        }
+    }
+}
+
+/// Unified Xynthex S1 reason codes (`0..=31`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(u16)]
+pub enum ReasonCode {
+    /// `0`: Unknown instrument identifier.
+    UnknownInstrument = 0,
+    /// `1`: Instrument is not active.
+    NotActive = 1,
+    /// `2`: Duplicate client order identifier.
+    DuplicateClOrdId = 2,
+    /// `3`: Quantity outside instrument min/max range.
+    QuantityOutOfRange = 3,
+    /// `4`: Zero price on a limit order.
+    ZeroPrice = 4,
+    /// `5`: Zero quantity.
+    ZeroQuantity = 5,
+    /// `6`: Account rate limit exceeded.
+    RateLimited = 6,
+    /// `7`: Insufficient collateral for margin requirement.
+    InsufficientCollateral = 7,
+    /// `8`: Other admission failure.
+    AdmissionOther = 8,
+    /// `9`: No opposite price available for market order.
+    NoOppositePrice = 9,
+    /// `10`: Price collar overflow.
+    CollarOverflow = 10,
+    /// `11`: Order identifier space exhausted.
+    OrderIdExhausted = 11,
+    /// `12`: Order book refused the operation.
+    BookRefused = 12,
+    /// `13`: Price outside allowed price band.
+    PriceBand = 13,
+    /// `14`: Leaf node refused the operation.
+    LeafRefused = 14,
+    /// `15`: Unknown order identifier.
+    UnknownOrder = 15,
+    /// `16`: Session or account does not own the order.
+    NotOwner = 16,
+    /// `17`: Order session is not open.
+    SessionNotOpen = 17,
+    /// `18`: Session does not belong to the account.
+    SessionAccountMismatch = 18,
+    /// `19`: Ingress queue is full.
+    IngressFull = 19,
+    /// `20`: Maximum concurrent sessions exceeded.
+    SessionLimit = 20,
+    /// `21`: Invalid client order identifier.
+    InvalidClOrdId = 21,
+    /// `22`: Invalid price.
+    InvalidPrice = 22,
+    /// `23`: Invalid quantity.
+    InvalidQuantity = 23,
+    /// `24`: Unknown order reference in session map.
+    UnknownOrderRef = 24,
+    /// `25`: Unsupported field value or template.
+    Unsupported = 25,
+    /// `26`: Exchange run has ended.
+    RunEnded = 26,
+    /// `27`: Client is not logged on.
+    NotLoggedOn = 27,
+    /// `28`: Client is not authorized.
+    NotAuthorized = 28,
+    /// `29`: Unknown account identifier.
+    UnknownAccount = 29,
+    /// `30`: Account is not an external account.
+    NotExternal = 30,
+    /// `31`: Reduce-only constraint violated.
+    ReduceOnly = 31,
+}
+
+impl ReasonCode {
+    /// Converts a wire `u16` S1 code into a [`ReasonCode`].
+    #[must_use]
+    pub const fn from_code(code: u16) -> Option<Self> {
+        match code {
+            0 => Some(Self::UnknownInstrument),
+            1 => Some(Self::NotActive),
+            2 => Some(Self::DuplicateClOrdId),
+            3 => Some(Self::QuantityOutOfRange),
+            4 => Some(Self::ZeroPrice),
+            5 => Some(Self::ZeroQuantity),
+            6 => Some(Self::RateLimited),
+            7 => Some(Self::InsufficientCollateral),
+            8 => Some(Self::AdmissionOther),
+            9 => Some(Self::NoOppositePrice),
+            10 => Some(Self::CollarOverflow),
+            11 => Some(Self::OrderIdExhausted),
+            12 => Some(Self::BookRefused),
+            13 => Some(Self::PriceBand),
+            14 => Some(Self::LeafRefused),
+            15 => Some(Self::UnknownOrder),
+            16 => Some(Self::NotOwner),
+            17 => Some(Self::SessionNotOpen),
+            18 => Some(Self::SessionAccountMismatch),
+            19 => Some(Self::IngressFull),
+            20 => Some(Self::SessionLimit),
+            21 => Some(Self::InvalidClOrdId),
+            22 => Some(Self::InvalidPrice),
+            23 => Some(Self::InvalidQuantity),
+            24 => Some(Self::UnknownOrderRef),
+            25 => Some(Self::Unsupported),
+            26 => Some(Self::RunEnded),
+            27 => Some(Self::NotLoggedOn),
+            28 => Some(Self::NotAuthorized),
+            29 => Some(Self::UnknownAccount),
+            30 => Some(Self::NotExternal),
+            31 => Some(Self::ReduceOnly),
+            _ => None,
+        }
+    }
+
+    /// Returns the numeric wire value of this reason code.
+    #[must_use]
+    #[inline]
+    pub const fn as_u16(self) -> u16 {
+        self as u16
+    }
+
+    /// Returns the canonical PascalCase S1 name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::UnknownInstrument => "UnknownInstrument",
+            Self::NotActive => "NotActive",
+            Self::DuplicateClOrdId => "DuplicateClOrdId",
+            Self::QuantityOutOfRange => "QuantityOutOfRange",
+            Self::ZeroPrice => "ZeroPrice",
+            Self::ZeroQuantity => "ZeroQuantity",
+            Self::RateLimited => "RateLimited",
+            Self::InsufficientCollateral => "InsufficientCollateral",
+            Self::AdmissionOther => "AdmissionOther",
+            Self::NoOppositePrice => "NoOppositePrice",
+            Self::CollarOverflow => "CollarOverflow",
+            Self::OrderIdExhausted => "OrderIdExhausted",
+            Self::BookRefused => "BookRefused",
+            Self::PriceBand => "PriceBand",
+            Self::LeafRefused => "LeafRefused",
+            Self::UnknownOrder => "UnknownOrder",
+            Self::NotOwner => "NotOwner",
+            Self::SessionNotOpen => "SessionNotOpen",
+            Self::SessionAccountMismatch => "SessionAccountMismatch",
+            Self::IngressFull => "IngressFull",
+            Self::SessionLimit => "SessionLimit",
+            Self::InvalidClOrdId => "InvalidClOrdId",
+            Self::InvalidPrice => "InvalidPrice",
+            Self::InvalidQuantity => "InvalidQuantity",
+            Self::UnknownOrderRef => "UnknownOrderRef",
+            Self::Unsupported => "Unsupported",
+            Self::RunEnded => "RunEnded",
+            Self::NotLoggedOn => "NotLoggedOn",
+            Self::NotAuthorized => "NotAuthorized",
+            Self::UnknownAccount => "UnknownAccount",
+            Self::NotExternal => "NotExternal",
+            Self::ReduceOnly => "ReduceOnly",
+        }
+    }
+}
+
+impl fmt::Display for ReasonCode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Order or book side.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[repr(u8)]
+pub enum Side {
+    /// Buy / Bid (`0` in SBE, `"1"` in FIX, `"buy"` in JSON).
+    Buy = 0,
+    /// Sell / Ask (`1` in SBE, `"2"` in FIX, `"sell"` in JSON).
+    Sell = 1,
+}
+
+impl Side {
+    /// Decodes a [`Side`] from its SBE `u8` wire value.
+    #[must_use]
+    pub const fn from_sbe(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::Buy),
+            1 => Some(Self::Sell),
+            _ => None,
+        }
+    }
+
+    /// Encodes this [`Side`] to its SBE `u8` wire value.
+    #[must_use]
+    #[inline]
+    pub const fn to_sbe(self) -> u8 {
+        self as u8
+    }
+
+    /// Encodes this [`Side`] to its FIX 4.4 tag 54 value (`"1"` or `"2"`).
+    #[must_use]
+    #[inline]
+    pub const fn to_fix(self) -> &'static str {
+        match self {
+            Self::Buy => "1",
+            Self::Sell => "2",
+        }
+    }
+}
+
+/// Order type for WebSocket and SBE order entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[repr(u8)]
+pub enum OrderType {
+    /// Limit order (`0` in SBE, `"limit"` in JSON).
+    Limit = 0,
+    /// Market order (`1` in SBE, `"market"` in JSON).
+    Market = 1,
+}
+
+impl OrderType {
+    /// Decodes an [`OrderType`] from its SBE `u8` wire value.
+    #[must_use]
+    pub const fn from_sbe(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::Limit),
+            1 => Some(Self::Market),
+            _ => None,
+        }
+    }
+
+    /// Encodes this [`OrderType`] to its SBE `u8` wire value.
+    #[must_use]
+    #[inline]
+    pub const fn to_sbe(self) -> u8 {
+        self as u8
+    }
+}
+
+/// FIX 4.4 `OrdType (40)` values supported by Xynthex.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum FixOrdType {
+    /// `"1"`: Market.
+    Market,
+    /// `"2"`: Limit.
+    Limit,
+    /// `"3"`: Stop (market trigger).
+    Stop,
+    /// `"4"`: Stop Limit (limit trigger).
+    StopLimit,
+    /// `"J"`: Market If Touched (take-profit trigger).
+    MarketIfTouched,
+}
+
+impl FixOrdType {
+    /// Returns the FIX 4.4 tag 40 wire string.
+    #[must_use]
+    #[inline]
+    pub const fn to_fix(self) -> &'static str {
+        match self {
+            Self::Market => "1",
+            Self::Limit => "2",
+            Self::Stop => "3",
+            Self::StopLimit => "4",
+            Self::MarketIfTouched => "J",
+        }
+    }
+}
+
+/// Time-in-force policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[repr(u8)]
+pub enum Tif {
+    /// Good-Til-Cancelled (`0` in SBE, `"1"` in FIX, `"gtc"` in JSON).
+    Gtc = 0,
+    /// Immediate-Or-Cancel (`1` in SBE, `"3"` in FIX, `"ioc"` in JSON).
+    Ioc = 1,
+    /// Fill-Or-Kill (`2` in SBE, `"4"` in FIX, `"fok"` in JSON).
+    Fok = 2,
+}
+
+impl Tif {
+    /// Decodes a [`Tif`] from its SBE `u8` wire value.
+    #[must_use]
+    pub const fn from_sbe(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::Gtc),
+            1 => Some(Self::Ioc),
+            2 => Some(Self::Fok),
+            _ => None,
+        }
+    }
+
+    /// Encodes this [`Tif`] to its SBE `u8` wire value.
+    #[must_use]
+    #[inline]
+    pub const fn to_sbe(self) -> u8 {
+        self as u8
+    }
+
+    /// Encodes this [`Tif`] to its FIX 4.4 tag 59 wire string.
+    #[must_use]
+    #[inline]
+    pub const fn to_fix(self) -> &'static str {
+        match self {
+            Self::Gtc => "1",
+            Self::Ioc => "3",
+            Self::Fok => "4",
+        }
+    }
+}
+
+/// Cancel-on-disconnect session policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[repr(u8)]
+pub enum CodMode {
+    /// Use the account's default cancel-on-disconnect setting (`0` in SBE).
+    #[default]
+    AccountDefault = 0,
+    /// Enable cancel-on-disconnect (`1` in SBE).
+    On = 1,
+    /// Disable cancel-on-disconnect (`2` in SBE).
+    Off = 2,
+}
+
+impl CodMode {
+    /// Decodes a [`CodMode`] from its SBE `u8` wire value.
+    #[must_use]
+    pub const fn from_sbe(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::AccountDefault),
+            1 => Some(Self::On),
+            2 => Some(Self::Off),
+            _ => None,
+        }
+    }
+
+    /// Encodes this [`CodMode`] to its SBE `u8` wire value.
+    #[must_use]
+    #[inline]
+    pub const fn to_sbe(self) -> u8 {
+        self as u8
+    }
+}
+
+/// Identifier selector for cancel and replace requests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[repr(u8)]
+pub enum OrderLookupBy {
+    /// Lookup by exchange `orderId` (`0` in SBE).
+    OrderId = 0,
+    /// Lookup by session `clOrdId` (`1` in SBE).
+    ClOrdId = 1,
+}
+
+impl OrderLookupBy {
+    /// Encodes this [`OrderLookupBy`] to its SBE `u8` wire value.
+    #[must_use]
+    #[inline]
+    pub const fn to_sbe(self) -> u8 {
+        self as u8
+    }
+}
+
+/// Price source evaluated by a conditional trigger order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[repr(u8)]
+pub enum TriggerSource {
+    /// Last traded price (`0` in SBE, `"1"` in FIX).
+    Last = 0,
+    /// Instrument mark price (`1` in SBE, `"2"` in FIX).
+    Mark = 1,
+    /// Underlying index price (`2` in SBE, `"3"` in FIX).
+    Index = 2,
+}
+
+impl TriggerSource {
+    /// Decodes a [`TriggerSource`] from its SBE `u8` wire value.
+    #[must_use]
+    pub const fn from_sbe(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::Last),
+            1 => Some(Self::Mark),
+            2 => Some(Self::Index),
+            _ => None,
+        }
+    }
+
+    /// Encodes this [`TriggerSource`] to its SBE `u8` wire value.
+    #[must_use]
+    #[inline]
+    pub const fn to_sbe(self) -> u8 {
+        self as u8
+    }
+
+    /// Encodes this [`TriggerSource`] to its FIX 4.4 tag 20019 value.
+    #[must_use]
+    #[inline]
+    pub const fn to_fix(self) -> &'static str {
+        match self {
+            Self::Last => "1",
+            Self::Mark => "2",
+            Self::Index => "3",
+        }
+    }
+}
+
+/// Comparison operator for conditional triggers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[repr(u8)]
+pub enum TriggerOp {
+    /// Trigger fires when source price is greater than or equal to `level` (`0` in SBE).
+    AtOrAbove = 0,
+    /// Trigger fires when source price is less than or equal to `level` (`1` in SBE).
+    AtOrBelow = 1,
+}
+
+impl TriggerOp {
+    /// Decodes a [`TriggerOp`] from its SBE `u8` wire value.
+    #[must_use]
+    pub const fn from_sbe(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::AtOrAbove),
+            1 => Some(Self::AtOrBelow),
+            _ => None,
+        }
+    }
+
+    /// Encodes this [`TriggerOp`] to its SBE `u8` wire value.
+    #[must_use]
+    #[inline]
+    pub const fn to_sbe(self) -> u8 {
+        self as u8
+    }
+}
+
+/// Instrument product class.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[repr(u8)]
+pub enum InstrumentKind {
+    /// Spot market (`0`).
+    Spot = 0,
+    /// Dated future (`1`).
+    Future = 1,
+    /// Perpetual swap (`2`).
+    Perpetual = 2,
+    /// European option (`3`).
+    Option = 3,
+}
+
+impl InstrumentKind {
+    /// Decodes an [`InstrumentKind`] from its SBE `u8` wire value.
+    #[must_use]
+    pub const fn from_sbe(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::Spot),
+            1 => Some(Self::Future),
+            2 => Some(Self::Perpetual),
+            3 => Some(Self::Option),
+            _ => None,
+        }
+    }
+}
+
+/// Option right (`putCall`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[repr(u8)]
+pub enum PutCall {
+    /// Not an option (`0`).
+    None = 0,
+    /// Call option (`1`).
+    Call = 1,
+    /// Put option (`2`).
+    Put = 2,
+}
+
+impl PutCall {
+    /// Decodes a [`PutCall`] from its SBE `u8` wire value.
+    #[must_use]
+    pub const fn from_sbe(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::None),
+            1 => Some(Self::Call),
+            2 => Some(Self::Put),
+            _ => None,
+        }
+    }
+}
+
+/// Lifecycle status of an instrument.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[repr(u8)]
+pub enum InstrumentStatus {
+    /// Active for trading (`0`).
+    Active = 0,
+    /// Temporarily halted (`1`).
+    Halted = 1,
+    /// Undergoing expiry settlement (`2`).
+    Settling = 2,
+    /// Expired (`3`).
+    Expired = 3,
+}
+
+impl InstrumentStatus {
+    /// Decodes an [`InstrumentStatus`] from its SBE `u8` wire value.
+    #[must_use]
+    pub const fn from_sbe(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::Active),
+            1 => Some(Self::Halted),
+            2 => Some(Self::Settling),
+            3 => Some(Self::Expired),
+            _ => None,
+        }
+    }
+}
+
+/// Client connection configuration for all Xynthex gateways.
+#[derive(Clone)]
+pub struct ClientConfig {
+    /// REST base origin (e.g. `"https://xynthex.quantstratum.com"`).
+    pub rest_origin: String,
+    /// WebSocket URL (e.g. `"wss://xynthex.quantstratum.com/ws"`).
+    pub ws_url: String,
+    /// Hostname for FIX 4.4, SBE-OE, and SBE-MD TLS gateways.
+    pub host: String,
+    /// FIX 4.4 TLS port (default `9878`).
+    pub fix_port: u16,
+    /// SBE Order Entry (FIXP) TLS port (default `9879`).
+    pub sbe_oe_port: u16,
+    /// SBE Market Data TLS port (default `9880`).
+    pub sbe_md_port: u16,
+    /// Optional numeric account identifier (required for FIX and SBE-OE).
+    pub account_id: Option<u32>,
+    /// Optional Ed25519 bearer / API token (redacted in `Debug` output).
+    pub token: Option<String>,
+    /// Request and handshake timeout.
+    pub timeout: Duration,
+}
+
+impl Default for ClientConfig {
+    fn default() -> Self {
+        Self {
+            rest_origin: DEFAULT_REST_ORIGIN.to_owned(),
+            ws_url: DEFAULT_WS_URL.to_owned(),
+            host: DEFAULT_HOST.to_owned(),
+            fix_port: DEFAULT_FIX_PORT,
+            sbe_oe_port: DEFAULT_SBE_OE_PORT,
+            sbe_md_port: DEFAULT_SBE_MD_PORT,
+            account_id: None,
+            token: None,
+            timeout: Duration::from_secs(10),
+        }
+    }
+}
+
+impl fmt::Debug for ClientConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ClientConfig")
+            .field("rest_origin", &self.rest_origin)
+            .field("ws_url", &self.ws_url)
+            .field("host", &self.host)
+            .field("fix_port", &self.fix_port)
+            .field("sbe_oe_port", &self.sbe_oe_port)
+            .field("sbe_md_port", &self.sbe_md_port)
+            .field("account_id", &self.account_id)
+            .field("token", &self.token.as_ref().map(|_| "<redacted>"))
+            .field("timeout", &self.timeout)
+            .finish()
+    }
+}
+
+/// Opens a rustls TLS connection to `host:port` using Mozilla's `webpki-roots`.
+///
+/// # Errors
+///
+/// Returns [`Error::Io`] if TCP connection or TLS handshake fails, or
+/// [`Error::Tls`] if `host` is not a valid DNS name or IP address.
+pub(crate) async fn connect_tls(host: &str, port: u16) -> Result<TlsStream<TcpStream>> {
+    let mut root_store = RootCertStore::empty();
+    root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let tls_cfg = RustlsClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| Error::Tls(format!("invalid tls protocol versions: {e}")))?
+        .with_root_certificates(root_store)
+        .with_no_client_auth();
+    let connector = TlsConnector::from(Arc::new(tls_cfg));
+
+    let server_name = ServerName::try_from(host.to_owned())
+        .map_err(|e| Error::Tls(format!("invalid server name '{host}': {e}")))?;
+
+    let tcp = TcpStream::connect((host, port)).await?;
+    let _ = tcp.set_nodelay(true);
+    let stream = connector.connect(server_name, tcp).await?;
+    Ok(stream)
+}
+
+/// Serde helpers for decimal-string-encoded integers in REST and WebSocket JSON.
+pub mod str_num {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    /// Serializes a `u64` as a base-10 string.
+    ///
+    /// # Errors
+    ///
+    /// Returns any serializer error.
+    pub fn serialize_u64<S: Serializer>(v: &u64, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&v.to_string())
+    }
+
+    /// Deserializes a `u64` from a base-10 string.
+    ///
+    /// # Errors
+    ///
+    /// Returns a deserialization error if the string is not a valid `u64`.
+    pub fn deserialize_u64<'de, D: Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
+        let raw = String::deserialize(d)?;
+        raw.parse::<u64>().map_err(serde::de::Error::custom)
+    }
+
+    /// Serializes an `Option<u64>` as an optional base-10 string.
+    ///
+    /// # Errors
+    ///
+    /// Returns any serializer error.
+    pub fn serialize_opt_u64<S: Serializer>(v: &Option<u64>, s: S) -> Result<S::Ok, S::Error> {
+        match v {
+            Some(n) => s.serialize_some(&n.to_string()),
+            None => s.serialize_none(),
+        }
+    }
+
+    /// Deserializes an `Option<u64>` from an optional base-10 string.
+    ///
+    /// # Errors
+    ///
+    /// Returns a deserialization error if present and not a valid `u64`.
+    pub fn deserialize_opt_u64<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
+        let opt = Option::<String>::deserialize(d)?;
+        match opt {
+            Some(raw) => raw
+                .parse::<u64>()
+                .map(Some)
+                .map_err(serde::de::Error::custom),
+            None => Ok(None),
+        }
+    }
+
+    /// Serializes a `u128` as a base-10 string.
+    ///
+    /// # Errors
+    ///
+    /// Returns any serializer error.
+    pub fn serialize_u128<S: Serializer>(v: &u128, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&v.to_string())
+    }
+
+    /// Deserializes a `u128` from a base-10 string.
+    ///
+    /// # Errors
+    ///
+    /// Returns a deserialization error if the string is not a valid `u128`.
+    pub fn deserialize_u128<'de, D: Deserializer<'de>>(d: D) -> Result<u128, D::Error> {
+        let raw = String::deserialize(d)?;
+        raw.parse::<u128>().map_err(serde::de::Error::custom)
+    }
+
+    /// Serializes an `i128` as a signed base-10 string.
+    ///
+    /// # Errors
+    ///
+    /// Returns any serializer error.
+    pub fn serialize_i128<S: Serializer>(v: &i128, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&v.to_string())
+    }
+
+    /// Deserializes an `i128` from a signed base-10 string.
+    ///
+    /// # Errors
+    ///
+    /// Returns a deserialization error if the string is not a valid `i128`.
+    pub fn deserialize_i128<'de, D: Deserializer<'de>>(d: D) -> Result<i128, D::Error> {
+        let raw = String::deserialize(d)?;
+        raw.parse::<i128>().map_err(serde::de::Error::custom)
+    }
+
+    /// Serde `with` module for `Option<u64>` encoded as a decimal string.
+    pub mod opt_u64_serde {
+        use serde::{Deserializer, Serializer};
+
+        /// Serializes an `Option<u64>` as an optional base-10 string.
+        ///
+        /// # Errors
+        ///
+        /// Returns any serializer error.
+        pub fn serialize<S: Serializer>(v: &Option<u64>, s: S) -> Result<S::Ok, S::Error> {
+            super::serialize_opt_u64(v, s)
+        }
+
+        /// Deserializes an `Option<u64>` from an optional base-10 string.
+        ///
+        /// # Errors
+        ///
+        /// Returns a deserialization error if present and not a valid `u64`.
+        pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
+            super::deserialize_opt_u64(d)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reason_codes_cover_zero_through_thirty_one() {
+        for code in 0..=31u16 {
+            let reason = ReasonCode::from_code(code).expect("valid S1 code");
+            assert_eq!(reason.as_u16(), code);
+            assert!(!reason.as_str().is_empty());
+        }
+        assert_eq!(ReasonCode::from_code(32), None);
+        assert_eq!(ReasonCode::from_code(u16::MAX), None);
+    }
+
+    #[test]
+    fn dec128_round_trips_positive_and_negative_mantissas() {
+        let pos = Dec128::from_parts(123_456, 4);
+        assert_eq!(pos.mantissa(), 123_456);
+        assert_eq!(pos.to_string(), "12.3456");
+
+        let neg = Dec128::from_parts(-5, 3);
+        assert_eq!(neg.mantissa(), -5);
+        assert_eq!(neg.to_string(), "-0.005");
+
+        let int = Dec128::from_parts(42, 0);
+        assert_eq!(int.to_string(), "42");
+    }
+
+    #[test]
+    fn fixed_point_newtypes_serialize_as_exact_json_strings() {
+        assert_eq!(serde_json::to_string(&Ticks(10_500)).unwrap(), "\"10500\"");
+        assert_eq!(
+            serde_json::from_str::<Ticks>("\"10500\"").unwrap(),
+            Ticks(10_500)
+        );
+        assert_eq!(serde_json::to_string(&Lots(25)).unwrap(), "\"25\"");
+        assert_eq!(serde_json::to_string(&SignedLots(-7)).unwrap(), "\"-7\"");
+        assert_eq!(
+            serde_json::to_string(&CashQuanta(-1_000_000)).unwrap(),
+            "\"-1000000\""
+        );
+    }
+
+    #[test]
+    fn client_config_debug_redacts_token() {
+        let cfg = ClientConfig {
+            token: Some("super-secret-token".to_owned()),
+            ..ClientConfig::default()
+        };
+        let rendered = format!("{cfg:?}");
+        assert!(!rendered.contains("super-secret-token"));
+        assert!(rendered.contains("<redacted>"));
+    }
+}

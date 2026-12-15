@@ -1,0 +1,807 @@
+// SPDX-License-Identifier: MIT
+
+//! Async FIX 4.4 client over TLS (`xynthex.quantstratum.com:9878`) and
+//! SOH-delimited FIX 4.4 encoder/decoder.
+
+use std::fmt;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use bytes::BytesMut;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio_rustls::client::TlsStream;
+
+use crate::error::{Error, Result};
+use crate::types::{FixOrdType, Lots, Side, Tif, TriggerSource, connect_tls};
+
+/// FIX 4.4 BeginString value (`8=FIX.4.4`).
+pub const FIX_BEGIN_STRING: &str = "FIX.4.4";
+
+/// Xynthex TargetCompID (`56=XYNTHEX`).
+pub const FIX_TARGET_COMP_ID: &str = "XYNTHEX";
+
+/// ASCII Start-Of-Header delimiter (`0x01`).
+pub const SOH: u8 = 0x01;
+
+/// Parsed FIX 4.4 message type (`MsgType`, tag 35).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum FixMsgType {
+    /// `0`: Heartbeat.
+    Heartbeat,
+    /// `1`: TestRequest.
+    TestRequest,
+    /// `2`: ResendRequest.
+    ResendRequest,
+    /// `3`: Session-level Reject.
+    Reject,
+    /// `4`: SequenceReset.
+    SequenceReset,
+    /// `5`: Logout.
+    Logout,
+    /// `A`: Logon.
+    Logon,
+    /// `8`: ExecutionReport.
+    ExecutionReport,
+    /// `9`: OrderCancelReject.
+    OrderCancelReject,
+    /// `j`: BusinessMessageReject.
+    BusinessMessageReject,
+    /// `y`: SecurityList.
+    SecurityList,
+    /// `f`: SecurityStatus.
+    SecurityStatus,
+    /// `U2`: AccountReportStatus.
+    AccountReportStatus,
+    /// `U3`: LiquidationReport.
+    LiquidationReport,
+    /// Any other message type string.
+    Other(String),
+}
+
+impl FixMsgType {
+    /// Parses a tag 35 `MsgType` string into [`FixMsgType`].
+    #[must_use]
+    pub fn parse(s: &str) -> Self {
+        match s {
+            "0" => Self::Heartbeat,
+            "1" => Self::TestRequest,
+            "2" => Self::ResendRequest,
+            "3" => Self::Reject,
+            "4" => Self::SequenceReset,
+            "5" => Self::Logout,
+            "A" => Self::Logon,
+            "8" => Self::ExecutionReport,
+            "9" => Self::OrderCancelReject,
+            "j" => Self::BusinessMessageReject,
+            "y" => Self::SecurityList,
+            "f" => Self::SecurityStatus,
+            "U2" => Self::AccountReportStatus,
+            "U3" => Self::LiquidationReport,
+            other => Self::Other(other.to_owned()),
+        }
+    }
+}
+
+/// A decoded FIX 4.4 message with ordered `(tag, value)` fields.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FixMessage {
+    /// Parsed `MsgType (35)`.
+    pub msg_type: FixMsgType,
+    /// Parsed `MsgSeqNum (34)`.
+    pub seq_num: u64,
+    /// All tag-value pairs in wire order.
+    pub fields: Vec<(u32, String)>,
+}
+
+impl FixMessage {
+    /// Returns the first value matching `tag`, if present.
+    #[must_use]
+    pub fn get(&self, tag: u32) -> Option<&str> {
+        self.fields
+            .iter()
+            .find(|(t, _)| *t == tag)
+            .map(|(_, v)| v.as_str())
+    }
+
+    /// Returns all values matching `tag` in wire order (useful for repeating groups).
+    #[must_use]
+    pub fn get_all(&self, tag: u32) -> Vec<&str> {
+        self.fields
+            .iter()
+            .filter(|(t, _)| *t == tag)
+            .map(|(_, v)| v.as_str())
+            .collect()
+    }
+}
+
+/// Formats the current UTC wall-clock time as FIX `YYYYMMDD-HH:MM:SS.sss`.
+#[must_use]
+pub fn utc_timestamp_now() -> String {
+    let dur = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    format_utc_timestamp(dur.as_secs(), dur.subsec_millis())
+}
+
+/// Formats Unix seconds and milliseconds as FIX `YYYYMMDD-HH:MM:SS.sss`.
+#[must_use]
+pub fn format_utc_timestamp(unix_secs: u64, millis: u32) -> String {
+    let days = unix_secs / 86_400;
+    let secs_of_day = unix_secs % 86_400;
+    let hour = secs_of_day / 3_600;
+    let minute = (secs_of_day % 3_600) / 60;
+    let second = secs_of_day % 60;
+    let (year, month, day) = civil_from_days(days);
+    format!(
+        "{year:04}{month:02}{day:02}-{hour:02}:{minute:02}:{second:02}.{:03}",
+        millis % 1_000
+    )
+}
+
+/// Howard Hinnant's civil-from-days algorithm for non-negative Unix days.
+#[must_use]
+const fn civil_from_days(days_since_epoch: u64) -> (u64, u64, u64) {
+    let z = days_since_epoch + 719_468;
+    let era = z / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    (year, m, d)
+}
+
+/// Computes the FIX 4.4 modulo-256 checksum over `bytes`.
+#[must_use]
+pub fn compute_checksum(bytes: &[u8]) -> u8 {
+    let mut sum: u32 = 0;
+    for &b in bytes {
+        sum = sum.wrapping_add(u32::from(b));
+    }
+    (sum & 0xFF) as u8
+}
+
+/// Encodes a complete FIX 4.4 frame with `8=FIX.4.4`, `9=<BodyLength>`, standard
+/// header tags (`35`, `34`, `49`, `52`, `56`), custom body fields, and `10=<CheckSum>`.
+#[must_use]
+pub fn encode_message(
+    msg_type: &str,
+    seq_num: u64,
+    sender_comp_id: &str,
+    target_comp_id: &str,
+    sending_time: &str,
+    body_fields: &[(u32, String)],
+) -> Vec<u8> {
+    let mut body = Vec::with_capacity(256);
+    append_field(&mut body, 35, msg_type);
+    append_field(&mut body, 34, &seq_num.to_string());
+    append_field(&mut body, 49, sender_comp_id);
+    append_field(&mut body, 52, sending_time);
+    append_field(&mut body, 56, target_comp_id);
+    for (tag, val) in body_fields {
+        append_field(&mut body, *tag, val);
+    }
+
+    let mut frame = Vec::with_capacity(body.len().saturating_add(40));
+    append_field(&mut frame, 8, FIX_BEGIN_STRING);
+    append_field(&mut frame, 9, &body.len().to_string());
+    frame.extend_from_slice(&body);
+
+    let csum = compute_checksum(&frame);
+    append_field(&mut frame, 10, &format!("{csum:03}"));
+    frame
+}
+
+fn append_field(buf: &mut Vec<u8>, tag: u32, value: &str) {
+    buf.extend_from_slice(tag.to_string().as_bytes());
+    buf.push(b'=');
+    buf.extend_from_slice(value.as_bytes());
+    buf.push(SOH);
+}
+
+/// Decodes and validates a single FIX 4.4 message frame (BeginString, BodyLength, CheckSum).
+///
+/// # Errors
+///
+/// Returns [`Error::FixProtocol`] if framing, UTF-8, `BodyLength (9)`, `CheckSum (10)`,
+/// `MsgType (35)`, or `MsgSeqNum (34)` is invalid.
+pub fn decode_message(raw: &[u8]) -> Result<FixMessage> {
+    let text = std::str::from_utf8(raw)
+        .map_err(|e| Error::FixProtocol(format!("invalid utf-8 in fix frame: {e}")))?;
+
+    let csum_marker = "\x0110=";
+    let csum_pos = text
+        .rfind(csum_marker)
+        .ok_or_else(|| Error::FixProtocol("missing trailer checksum tag 10".to_owned()))?;
+    let body_end_incl_soh = csum_pos
+        .checked_add(1)
+        .ok_or(Error::Overflow("fix checksum position"))?;
+    let checksum_slice = raw
+        .get(..body_end_incl_soh)
+        .ok_or_else(|| Error::FixProtocol("truncated frame before checksum".to_owned()))?;
+    let expected_csum = compute_checksum(checksum_slice);
+
+    let mut fields = Vec::new();
+    for part in text.split(char::from(SOH)) {
+        if part.is_empty() {
+            continue;
+        }
+        let (tag_str, val_str) = part
+            .split_once('=')
+            .ok_or_else(|| Error::FixProtocol(format!("malformed fix field: {part}")))?;
+        let tag = tag_str
+            .parse::<u32>()
+            .map_err(|_| Error::FixProtocol(format!("invalid numeric tag: {tag_str}")))?;
+        fields.push((tag, val_str.to_owned()));
+    }
+
+    let first = fields
+        .first()
+        .ok_or_else(|| Error::FixProtocol("empty fix message".to_owned()))?;
+    if first.0 != 8 || first.1 != FIX_BEGIN_STRING {
+        return Err(Error::FixProtocol(format!(
+            "invalid BeginString: tag {} = {}",
+            first.0, first.1
+        )));
+    }
+
+    let second = fields
+        .get(1)
+        .ok_or_else(|| Error::FixProtocol("missing BodyLength tag 9".to_owned()))?;
+    if second.0 != 9 {
+        return Err(Error::FixProtocol(format!(
+            "expected tag 9 second, got {}",
+            second.0
+        )));
+    }
+    let declared_len: usize = second
+        .1
+        .parse()
+        .map_err(|_| Error::FixProtocol(format!("invalid BodyLength: {}", second.1)))?;
+
+    let prefix_end = text
+        .find("\x019=")
+        .and_then(|p| {
+            let after_9 = text.get(p.checked_add(1)?..)?;
+            let soh_rel = after_9.find(char::from(SOH))?;
+            p.checked_add(1)?.checked_add(soh_rel)?.checked_add(1)
+        })
+        .ok_or_else(|| Error::FixProtocol("malformed tag 9 prefix".to_owned()))?;
+    let actual_len = body_end_incl_soh
+        .checked_sub(prefix_end)
+        .ok_or_else(|| Error::FixProtocol("invalid body boundaries".to_owned()))?;
+    if actual_len != declared_len {
+        return Err(Error::FixProtocol(format!(
+            "body length mismatch: declared {declared_len}, actual {actual_len}"
+        )));
+    }
+
+    let last = fields
+        .last()
+        .ok_or_else(|| Error::FixProtocol("missing trailer".to_owned()))?;
+    if last.0 != 10 {
+        return Err(Error::FixProtocol(format!(
+            "expected tag 10 last, got {}",
+            last.0
+        )));
+    }
+    let got_csum: u8 = last
+        .1
+        .parse()
+        .map_err(|_| Error::FixProtocol(format!("invalid checksum value: {}", last.1)))?;
+    if got_csum != expected_csum {
+        return Err(Error::FixProtocol(format!(
+            "checksum mismatch: expected {expected_csum:03}, got {got_csum:03}"
+        )));
+    }
+
+    let msg_type_str = fields
+        .iter()
+        .find(|(t, _)| *t == 35)
+        .map(|(_, v)| v.as_str())
+        .ok_or_else(|| Error::FixProtocol("missing MsgType tag 35".to_owned()))?;
+    let seq_num = fields
+        .iter()
+        .find(|(t, _)| *t == 34)
+        .map(|(_, v)| v.as_str())
+        .ok_or_else(|| Error::FixProtocol("missing MsgSeqNum tag 34".to_owned()))?
+        .parse::<u64>()
+        .map_err(|_| Error::FixProtocol("invalid MsgSeqNum tag 34".to_owned()))?;
+
+    Ok(FixMessage {
+        msg_type: FixMsgType::parse(msg_type_str),
+        seq_num,
+        fields,
+    })
+}
+
+/// Extracts one complete FIX 4.4 frame from `buf` if available.
+///
+/// # Errors
+///
+/// Returns [`Error::FixProtocol`] if the buffer begins with a malformed header.
+pub fn try_extract_frame(buf: &mut BytesMut) -> Result<Option<Vec<u8>>> {
+    if buf.is_empty() {
+        return Ok(None);
+    }
+    let prefix = b"8=FIX.4.4\x019=";
+    if buf.len() < prefix.len() {
+        if !prefix.starts_with(buf.as_ref()) {
+            return Err(Error::FixProtocol(
+                "stream does not start with 8=FIX.4.4\\x019=".to_owned(),
+            ));
+        }
+        return Ok(None);
+    }
+    if buf.get(..prefix.len()) != Some(prefix.as_slice()) {
+        return Err(Error::FixProtocol(
+            "invalid fix frame prefix (expected 8=FIX.4.4\\x019=)".to_owned(),
+        ));
+    }
+
+    let rest = buf
+        .get(prefix.len()..)
+        .ok_or(Error::Overflow("fix prefix slice"))?;
+    let Some(soh_rel) = rest.iter().position(|&b| b == SOH) else {
+        if rest.len() > 16 {
+            return Err(Error::FixProtocol(
+                "unterminated BodyLength field".to_owned(),
+            ));
+        }
+        return Ok(None);
+    };
+
+    let len_bytes = rest
+        .get(..soh_rel)
+        .ok_or(Error::Overflow("fix body length slice"))?;
+    let len_str = std::str::from_utf8(len_bytes)
+        .map_err(|_| Error::FixProtocol("non-utf8 BodyLength".to_owned()))?;
+    let body_len: usize = len_str
+        .parse()
+        .map_err(|_| Error::FixProtocol(format!("invalid BodyLength: {len_str}")))?;
+
+    // Header up to end of `9=<len>\x01` + body_len + `10=NNN\x01` (7 bytes).
+    let total_len = prefix
+        .len()
+        .checked_add(soh_rel)
+        .and_then(|v| v.checked_add(1))
+        .and_then(|v| v.checked_add(body_len))
+        .and_then(|v| v.checked_add(7))
+        .ok_or(Error::Overflow("fix total frame length"))?;
+
+    if buf.len() < total_len {
+        return Ok(None);
+    }
+    let frame = buf.split_to(total_len).to_vec();
+    Ok(Some(frame))
+}
+
+/// Async FIX 4.4 client over TLS (`xynthex.quantstratum.com:9878`).
+pub struct FixClient {
+    stream: TlsStream<TcpStream>,
+    read_buf: BytesMut,
+    account_id: u32,
+    sender_comp_id: String,
+    token: String,
+    next_seq_num: u64,
+}
+
+impl fmt::Debug for FixClient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FixClient")
+            .field("account_id", &self.account_id)
+            .field("sender_comp_id", &self.sender_comp_id)
+            .field("next_seq_num", &self.next_seq_num)
+            .field("token", &"<redacted>")
+            .finish_non_exhaustive()
+    }
+}
+
+impl FixClient {
+    /// Connects over TLS to `host:port` for `account_id` with Ed25519 `token`.
+    ///
+    /// Call [`FixClient::logon`] immediately after connecting.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Io`] or [`Error::Tls`].
+    pub async fn connect(
+        host: &str,
+        port: u16,
+        account_id: u32,
+        token: impl Into<String>,
+    ) -> Result<Self> {
+        let stream = connect_tls(host, port).await?;
+        Ok(Self {
+            stream,
+            read_buf: BytesMut::with_capacity(8192),
+            account_id,
+            sender_comp_id: format!("ACC{account_id}"),
+            token: token.into(),
+            next_seq_num: 1,
+        })
+    }
+
+    /// Returns the `SenderCompID` (`ACC<account_id>`).
+    #[must_use]
+    pub fn sender_comp_id(&self) -> &str {
+        &self.sender_comp_id
+    }
+
+    /// Sends a FIX 4.4 `Logon (A)` message with `ResetSeqNumFlag (141)=Y`,
+    /// `Username (553)`, `Password (554)`, and optional `CancelOnDisconnect (20001)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Io`] or [`Error::InvalidConfig`] if `heartbeat_secs` is not in `1..=120`.
+    pub async fn logon(&mut self, heartbeat_secs: u16, cod: Option<bool>) -> Result<()> {
+        if !(1..=120).contains(&heartbeat_secs) {
+            return Err(Error::InvalidConfig(format!(
+                "FIX HeartBtInt must be 1..=120, got {heartbeat_secs}"
+            )));
+        }
+        self.next_seq_num = 1;
+        let mut body = vec![
+            (98, "0".to_owned()),
+            (108, heartbeat_secs.to_string()),
+            (141, "Y".to_owned()),
+            (553, self.account_id.to_string()),
+            (554, self.token.clone()),
+        ];
+        if let Some(flag) = cod {
+            body.push((20001, if flag { "Y" } else { "N" }.to_owned()));
+        }
+        self.send_raw("A", &body).await
+    }
+
+    /// Sends a FIX 4.4 `Logout (5)` message.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Io`].
+    pub async fn logout(&mut self, text: Option<&str>) -> Result<()> {
+        let mut body = Vec::new();
+        if let Some(t) = text {
+            body.push((58, t.to_owned()));
+        }
+        self.send_raw("5", &body).await
+    }
+
+    /// Sends a FIX 4.4 `Heartbeat (0)` message, optionally echoing `TestReqID (112)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Io`].
+    pub async fn heartbeat(&mut self, test_req_id: Option<&str>) -> Result<()> {
+        let mut body = Vec::new();
+        if let Some(id) = test_req_id {
+            body.push((112, id.to_owned()));
+        }
+        self.send_raw("0", &body).await
+    }
+
+    /// Sends a FIX 4.4 `TestRequest (1)` message with `TestReqID (112)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Io`].
+    pub async fn test_request(&mut self, test_req_id: &str) -> Result<()> {
+        self.send_raw("1", &[(112, test_req_id.to_owned())]).await
+    }
+
+    /// Sends a FIX 4.4 `NewOrderSingle (D)` message.
+    ///
+    /// `price` and `stop_px` are exact decimal USDC strings (multiples of `tick`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Io`] or [`Error::InvalidConfig`] if `cl_ord_id == 0` or neither
+    /// `symbol` nor `security_id` is supplied.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn new_order_single(
+        &mut self,
+        cl_ord_id: u64,
+        symbol: Option<&str>,
+        security_id: Option<u32>,
+        side: Side,
+        qty: Lots,
+        ord_type: FixOrdType,
+        price: Option<&str>,
+        stop_px: Option<&str>,
+        tif: Option<Tif>,
+        reduce_only: bool,
+        trigger_source: Option<TriggerSource>,
+    ) -> Result<()> {
+        if cl_ord_id == 0 {
+            return Err(Error::InvalidConfig("ClOrdID (11) must be >= 1".to_owned()));
+        }
+        if symbol.is_none() && security_id.is_none() {
+            return Err(Error::InvalidConfig(
+                "either symbol (55) or security_id (48) is required".to_owned(),
+            ));
+        }
+
+        let mut body = Vec::with_capacity(14);
+        body.push((11, cl_ord_id.to_string()));
+        body.push((1, self.account_id.to_string()));
+        if let Some(sym) = symbol {
+            body.push((55, sym.to_owned()));
+        }
+        if let Some(sec_id) = security_id {
+            body.push((48, sec_id.to_string()));
+            body.push((22, "8".to_owned()));
+        }
+        body.push((54, side.to_fix().to_owned()));
+        body.push((60, utc_timestamp_now()));
+        body.push((38, qty.as_u64().to_string()));
+        body.push((40, ord_type.to_fix().to_owned()));
+        if let Some(px) = price {
+            body.push((44, px.to_owned()));
+        }
+        if let Some(spx) = stop_px {
+            body.push((99, spx.to_owned()));
+        }
+        if let Some(t) = tif {
+            body.push((59, t.to_fix().to_owned()));
+        }
+        if reduce_only {
+            body.push((18, "E".to_owned()));
+        }
+        if let Some(src) = trigger_source {
+            body.push((20019, src.to_fix().to_owned()));
+        }
+        self.send_raw("D", &body).await
+    }
+
+    /// Sends a FIX 4.4 `OrderCancelRequest (F)` message.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Io`] or [`Error::InvalidConfig`] if `cl_ord_id == 0`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn cancel_order(
+        &mut self,
+        cl_ord_id: u64,
+        orig_cl_ord_id: u64,
+        order_id: Option<u64>,
+        symbol: Option<&str>,
+        security_id: Option<u32>,
+        side: Side,
+        qty: Option<Lots>,
+    ) -> Result<()> {
+        if cl_ord_id == 0 {
+            return Err(Error::InvalidConfig("ClOrdID (11) must be >= 1".to_owned()));
+        }
+        let mut body = Vec::with_capacity(10);
+        body.push((11, cl_ord_id.to_string()));
+        body.push((41, orig_cl_ord_id.to_string()));
+        if let Some(oid) = order_id {
+            body.push((37, oid.to_string()));
+        }
+        body.push((1, self.account_id.to_string()));
+        if let Some(sym) = symbol {
+            body.push((55, sym.to_owned()));
+        }
+        if let Some(sec_id) = security_id {
+            body.push((48, sec_id.to_string()));
+            body.push((22, "8".to_owned()));
+        }
+        body.push((54, side.to_fix().to_owned()));
+        body.push((60, utc_timestamp_now()));
+        if let Some(q) = qty {
+            body.push((38, q.as_u64().to_string()));
+        }
+        self.send_raw("F", &body).await
+    }
+
+    /// Sends a FIX 4.4 `OrderCancelReplaceRequest (G)` message.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Io`] or [`Error::InvalidConfig`] if `cl_ord_id == 0`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn replace_order(
+        &mut self,
+        cl_ord_id: u64,
+        orig_cl_ord_id: u64,
+        order_id: Option<u64>,
+        symbol: Option<&str>,
+        security_id: Option<u32>,
+        side: Side,
+        qty: Lots,
+        price: &str,
+    ) -> Result<()> {
+        if cl_ord_id == 0 {
+            return Err(Error::InvalidConfig("ClOrdID (11) must be >= 1".to_owned()));
+        }
+        let mut body = Vec::with_capacity(12);
+        body.push((11, cl_ord_id.to_string()));
+        body.push((41, orig_cl_ord_id.to_string()));
+        if let Some(oid) = order_id {
+            body.push((37, oid.to_string()));
+        }
+        body.push((1, self.account_id.to_string()));
+        if let Some(sym) = symbol {
+            body.push((55, sym.to_owned()));
+        }
+        if let Some(sec_id) = security_id {
+            body.push((48, sec_id.to_string()));
+            body.push((22, "8".to_owned()));
+        }
+        body.push((54, side.to_fix().to_owned()));
+        body.push((60, utc_timestamp_now()));
+        body.push((38, qty.as_u64().to_string()));
+        body.push((40, "2".to_owned()));
+        body.push((44, price.to_owned()));
+        body.push((59, "1".to_owned()));
+        self.send_raw("G", &body).await
+    }
+
+    /// Sends a FIX 4.4 `SecurityListRequest (x)` message (`559=4`).
+    ///
+    /// `subscription_type`: `Some(0)` snapshot, `Some(1)` snapshot + updates, or `None`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Io`].
+    pub async fn security_list_request(
+        &mut self,
+        security_req_id: &str,
+        subscription_type: Option<u8>,
+    ) -> Result<()> {
+        let mut body = vec![(320, security_req_id.to_owned()), (559, "4".to_owned())];
+        if let Some(sub) = subscription_type {
+            body.push((263, sub.to_string()));
+        }
+        self.send_raw("x", &body).await
+    }
+
+    /// Sends a custom Xynthex `AccountReportRequest (U1)` message (`20003`, `20004`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Io`].
+    pub async fn account_report_request(
+        &mut self,
+        req_id: &str,
+        from_account_seq: u64,
+    ) -> Result<()> {
+        let body = vec![
+            (20003, req_id.to_owned()),
+            (20004, from_account_seq.to_string()),
+        ];
+        self.send_raw("U1", &body).await
+    }
+
+    /// Reads and decodes the next FIX 4.4 message from the TLS stream.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::ConnectionClosed`], [`Error::Io`], or [`Error::FixProtocol`].
+    pub async fn next_message(&mut self) -> Result<FixMessage> {
+        loop {
+            if let Some(raw) = try_extract_frame(&mut self.read_buf)? {
+                return decode_message(&raw);
+            }
+            let n = self.stream.read_buf(&mut self.read_buf).await?;
+            if n == 0 {
+                return Err(Error::ConnectionClosed);
+            }
+        }
+    }
+
+    async fn send_raw(&mut self, msg_type: &str, body: &[(u32, String)]) -> Result<()> {
+        let seq = self.next_seq_num;
+        let next = seq.checked_add(1).ok_or(Error::Overflow("fix seq_num"))?;
+        let ts = utc_timestamp_now();
+        let frame = encode_message(
+            msg_type,
+            seq,
+            &self.sender_comp_id,
+            FIX_TARGET_COMP_ID,
+            &ts,
+            body,
+        );
+        self.stream.write_all(&frame).await?;
+        self.stream.flush().await?;
+        self.next_seq_num = next;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fix_message_encodes_body_length_and_checksum_and_round_trips() {
+        let body = vec![
+            (98, "0".to_owned()),
+            (108, "30".to_owned()),
+            (141, "Y".to_owned()),
+            (553, "42".to_owned()),
+            (554, "tok.sig".to_owned()),
+        ];
+        let raw = encode_message(
+            "A",
+            1,
+            "ACC42",
+            FIX_TARGET_COMP_ID,
+            "20261215-06:00:00.000",
+            &body,
+        );
+        let decoded = decode_message(&raw).unwrap();
+        assert_eq!(decoded.msg_type, FixMsgType::Logon);
+        assert_eq!(decoded.seq_num, 1);
+        assert_eq!(decoded.get(49), Some("ACC42"));
+        assert_eq!(decoded.get(56), Some("XYNTHEX"));
+        assert_eq!(decoded.get(553), Some("42"));
+        assert_eq!(decoded.get(554), Some("tok.sig"));
+    }
+
+    #[test]
+    fn fix_decoder_rejects_corrupted_checksum() {
+        let mut raw = encode_message(
+            "0",
+            2,
+            "ACC42",
+            FIX_TARGET_COMP_ID,
+            "20261215-06:00:00.000",
+            &[],
+        );
+        // Flip a digit in the checksum trailer.
+        let idx = raw.len() - 2;
+        raw[idx] = if raw[idx] == b'0' { b'1' } else { b'0' };
+        let err = decode_message(&raw).unwrap_err();
+        assert!(matches!(err, Error::FixProtocol(_)));
+    }
+
+    #[test]
+    fn fix_stream_extractor_handles_partial_and_concatenated_frames() {
+        let f1 = encode_message(
+            "8",
+            5,
+            FIX_TARGET_COMP_ID,
+            "ACC42",
+            "20261215-06:00:00.000",
+            &[(37, "100".to_owned()), (11, "1".to_owned())],
+        );
+        let f2 = encode_message(
+            "U2",
+            6,
+            FIX_TARGET_COMP_ID,
+            "ACC42",
+            "20261215-06:00:00.001",
+            &[(20003, "req1".to_owned())],
+        );
+        let mut buf = BytesMut::new();
+        buf.extend_from_slice(&f1[..15]);
+        assert!(try_extract_frame(&mut buf).unwrap().is_none());
+        buf.extend_from_slice(&f1[15..]);
+        buf.extend_from_slice(&f2);
+
+        let e1 = try_extract_frame(&mut buf).unwrap().unwrap();
+        let m1 = decode_message(&e1).unwrap();
+        assert_eq!(m1.msg_type, FixMsgType::ExecutionReport);
+        assert_eq!(m1.get(37), Some("100"));
+
+        let e2 = try_extract_frame(&mut buf).unwrap().unwrap();
+        let m2 = decode_message(&e2).unwrap();
+        assert_eq!(m2.msg_type, FixMsgType::AccountReportStatus);
+        assert_eq!(m2.get(20003), Some("req1"));
+        assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn format_utc_timestamp_formats_known_epoch_correctly() {
+        assert_eq!(format_utc_timestamp(0, 0), "19700101-00:00:00.000");
+        assert_eq!(
+            format_utc_timestamp(1_700_000_000, 123),
+            "20231114-22:13:20.123"
+        );
+    }
+}

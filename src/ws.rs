@@ -1,0 +1,725 @@
+// SPDX-License-Identifier: MIT
+
+//! Async WebSocket client (`wss://xynthex.quantstratum.com/ws`) and typed JSON
+//! wire frames for market data, order entry, and account state.
+
+use std::fmt;
+
+use futures_util::{SinkExt, StreamExt};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use tokio::net::TcpStream;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
+
+use crate::error::{Error, Result};
+use crate::types::{
+    CodMode, Lots, OrderLookupBy, OrderType, Side, Ticks, Tif, TriggerOp, TriggerSource, str_num,
+};
+
+/// WebSocket protocol version sent in `hello`.
+pub const WS_PROTOCOL_VERSION: u32 = 1;
+
+/// Subscription scope for WebSocket `subscribe` and `unsubscribe` frames.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum WsScope {
+    /// Specific instruments listed in `instruments`.
+    Instruments,
+    /// All instruments on the exchange.
+    All,
+    /// Reference prices (index, option forwards, fixings, settlements).
+    Reference,
+    /// Instrument definitions and status updates only.
+    Definitions,
+    /// Account-private snapshots and reports (`subscribe` only).
+    Account,
+}
+
+/// All client-to-server WebSocket JSON frames (tagged by `"type"`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(
+    tag = "type",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum ClientMessage {
+    /// Initial authentication handshake frame (must be sent within 5s).
+    Hello {
+        /// Protocol version (`1`).
+        protocol: u32,
+        /// Ed25519 API or session token.
+        token: String,
+    },
+    /// Subscribe to market data or account updates.
+    Subscribe {
+        /// Client-chosen request identifier.
+        id: u32,
+        /// Subscription scope.
+        scope: WsScope,
+        /// Instrument IDs (only included when `scope == WsScope::Instruments`).
+        #[serde(skip_serializing_if = "Option::is_none")]
+        instruments: Option<Vec<u32>>,
+    },
+    /// Unsubscribe from a market data scope.
+    Unsubscribe {
+        /// Client-chosen request identifier.
+        id: u32,
+        /// Subscription scope.
+        scope: WsScope,
+        /// Instrument IDs (only included when `scope == WsScope::Instruments`).
+        #[serde(skip_serializing_if = "Option::is_none")]
+        instruments: Option<Vec<u32>>,
+    },
+    /// Open an order-entry session on this WebSocket connection.
+    OpenSession {
+        /// Client-chosen request identifier.
+        id: u32,
+        /// Cancel-on-disconnect policy.
+        cod: CodMode,
+    },
+    /// Close the active order-entry session cleanly.
+    CloseSession,
+    /// Submit a new limit or market order.
+    NewOrder {
+        /// Client request correlation ID.
+        #[serde(
+            serialize_with = "str_num::serialize_u64",
+            deserialize_with = "str_num::deserialize_u64"
+        )]
+        req_id: u64,
+        /// Unique client order ID (`>= 1`).
+        #[serde(
+            serialize_with = "str_num::serialize_u64",
+            deserialize_with = "str_num::deserialize_u64"
+        )]
+        cl_ord_id: u64,
+        /// Numeric instrument ID.
+        instrument: u32,
+        /// Order side.
+        side: Side,
+        /// Order quantity in lots.
+        qty: Lots,
+        /// Order type (`limit` or `market`).
+        ord_type: OrderType,
+        /// Limit price in ticks (`Ticks(0)` for market orders).
+        price: Ticks,
+        /// Time-in-force policy.
+        tif: Tif,
+    },
+    /// Cancel an active order by `orderId` or `clOrdId`.
+    CancelOrder {
+        /// Client request correlation ID.
+        #[serde(
+            serialize_with = "str_num::serialize_u64",
+            deserialize_with = "str_num::deserialize_u64"
+        )]
+        req_id: u64,
+        /// Reference selector (`orderId` or `clOrdId`).
+        by: OrderLookupBy,
+        /// Exchange order ID (`0` when cancelling by `clOrdId`).
+        #[serde(
+            serialize_with = "str_num::serialize_u64",
+            deserialize_with = "str_num::deserialize_u64"
+        )]
+        order_id: u64,
+        /// Client order ID (`0` when cancelling by `orderId`).
+        #[serde(
+            serialize_with = "str_num::serialize_u64",
+            deserialize_with = "str_num::deserialize_u64"
+        )]
+        cl_ord_id: u64,
+    },
+    /// Replace price and/or quantity of a resting limit order.
+    ReplaceOrder {
+        /// Client request correlation ID.
+        #[serde(
+            serialize_with = "str_num::serialize_u64",
+            deserialize_with = "str_num::deserialize_u64"
+        )]
+        req_id: u64,
+        /// Reference selector (`orderId` or `clOrdId`).
+        by: OrderLookupBy,
+        /// Exchange order ID (`0` when replacing by `clOrdId`).
+        #[serde(
+            serialize_with = "str_num::serialize_u64",
+            deserialize_with = "str_num::deserialize_u64"
+        )]
+        order_id: u64,
+        /// Client order ID (`0` when replacing by `orderId`).
+        #[serde(
+            serialize_with = "str_num::serialize_u64",
+            deserialize_with = "str_num::deserialize_u64"
+        )]
+        cl_ord_id: u64,
+        /// New limit price in ticks.
+        price: Ticks,
+        /// New quantity in lots.
+        qty: Lots,
+    },
+    /// Request replay of account execution reports starting at `from` (`acctSeq`).
+    ReportReplayRequest {
+        /// Client request correlation ID.
+        #[serde(
+            serialize_with = "str_num::serialize_u64",
+            deserialize_with = "str_num::deserialize_u64"
+        )]
+        req_id: u64,
+        /// Starting `acctSeq` to replay from.
+        #[serde(
+            serialize_with = "str_num::serialize_u64",
+            deserialize_with = "str_num::deserialize_u64"
+        )]
+        from: u64,
+    },
+    /// Place a conditional trigger order (stop / take-profit).
+    PlaceTrigger {
+        /// Client request correlation ID.
+        #[serde(
+            serialize_with = "str_num::serialize_u64",
+            deserialize_with = "str_num::deserialize_u64"
+        )]
+        req_id: u64,
+        /// Client order ID for the trigger (`>= 1`).
+        #[serde(
+            serialize_with = "str_num::serialize_u64",
+            deserialize_with = "str_num::deserialize_u64"
+        )]
+        cl_ord_id: u64,
+        /// Numeric instrument ID.
+        instrument: u32,
+        /// Order side when fired.
+        side: Side,
+        /// Quantity in lots.
+        qty: Lots,
+        /// Trigger price source (`last`, `mark`, `index`).
+        source: TriggerSource,
+        /// Trigger comparison operator (`atOrAbove`, `atOrBelow`).
+        op: TriggerOp,
+        /// Trigger activation level in ticks.
+        level: Ticks,
+        /// Child order type (`limit` or `market`).
+        ord_type: OrderType,
+        /// Child limit price in ticks (`Ticks(0)` for market).
+        price: Ticks,
+        /// Child TIF (`"gtc"`, `"ioc"`, `"fok"`, or `""` for market).
+        tif: String,
+        /// Reduce-only constraint flag.
+        reduce_only: bool,
+        /// Optional OCO partner `clOrdId` (`0` if none).
+        #[serde(
+            serialize_with = "str_num::serialize_u64",
+            deserialize_with = "str_num::deserialize_u64"
+        )]
+        oco: u64,
+    },
+    /// Cancel an active conditional trigger by `clOrdId`.
+    CancelTrigger {
+        /// Client request correlation ID.
+        #[serde(
+            serialize_with = "str_num::serialize_u64",
+            deserialize_with = "str_num::deserialize_u64"
+        )]
+        req_id: u64,
+        /// Client order ID of the trigger to cancel.
+        #[serde(
+            serialize_with = "str_num::serialize_u64",
+            deserialize_with = "str_num::deserialize_u64"
+        )]
+        cl_ord_id: u64,
+    },
+}
+
+/// All server-to-client WebSocket JSON frames (tagged by `"type"`).
+///
+/// Each variant carries the decoded JSON object payload (`serde_json::Value`)
+/// so forward-compatible fields never break deserialization.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+#[non_exhaustive]
+pub enum ServerMessage {
+    /// Handshake acknowledgement (`welcome`).
+    Welcome(Value),
+    /// Gateway or protocol error (`error`).
+    Error(Value),
+    /// Subscription acknowledgement (`subscribed`).
+    Subscribed(Value),
+    /// End of initial instrument definitions snapshot (`definitionsEnd`).
+    DefinitionsEnd(Value),
+    /// Instrument definition (`instrumentDefinition`).
+    InstrumentDefinition(Value),
+    /// Instrument status update (`instrumentStatus`).
+    InstrumentStatus(Value),
+    /// Full or chunked L2 order book snapshot (`bookSnapshot`).
+    BookSnapshot(Value),
+    /// Incremental L2 order book delta (`bookDelta`).
+    BookDelta(Value),
+    /// Public trade print (`trade`).
+    Trade(Value),
+    /// Instrument mark price update (`mark`).
+    Mark(Value),
+    /// Perpetual funding rate update (`fundingRate`).
+    FundingRate(Value),
+    /// Underlying index value (`indexValue`).
+    IndexValue(Value),
+    /// Option forward price (`optionForward`).
+    OptionForward(Value),
+    /// Settlement fixing sample (`fixing`).
+    Fixing(Value),
+    /// Final expiry settlement price (`settlement`).
+    Settlement(Value),
+    /// Reference data snapshot (`refSnapshot`).
+    RefSnapshot(Value),
+    /// Logical release batch boundary (`releaseEnd`).
+    ReleaseEnd(Value),
+    /// Server heartbeat (`heartbeat`).
+    Heartbeat(Value),
+    /// Exchange run status update (`runStatus`).
+    RunStatus(Value),
+    /// Exchange run ended notification (`runEnded`).
+    RunEnded(Value),
+    /// Order-entry session info (`sessionInfo`).
+    SessionInfo(Value),
+    /// Order accepted report (`orderAccepted`).
+    OrderAccepted(Value),
+    /// Order rejected report (`orderRejected`).
+    OrderRejected(Value),
+    /// Execution fill report (`fill`).
+    Fill(Value),
+    /// Order terminal state report (`orderDone`).
+    OrderDone(Value),
+    /// Order replaced report (`orderReplaced`).
+    OrderReplaced(Value),
+    /// Order replace rejected report (`replaceRejected`).
+    ReplaceRejected(Value),
+    /// Order cancel rejected report (`cancelRejected`).
+    CancelRejected(Value),
+    /// Edge-level pre-core rejection (`edgeReject`).
+    EdgeReject(Value),
+    /// Account report replay gap notice (`replayGap`).
+    ReplayGap(Value),
+    /// Account report replay completion notice (`replayComplete`).
+    ReplayComplete(Value),
+    /// Order session closed notice (`sessionClosed`).
+    SessionClosed(Value),
+    /// Conditional trigger accepted (`triggerAccepted`).
+    TriggerAccepted(Value),
+    /// Conditional trigger rejected (`triggerRejected`).
+    TriggerRejected(Value),
+    /// Conditional trigger fired (`triggerFired`).
+    TriggerFired(Value),
+    /// Conditional trigger cancelled (`triggerCancelled`).
+    TriggerCancelled(Value),
+    /// Conditional trigger deferred (`triggerDeferred`).
+    TriggerDeferred(Value),
+    /// Auto-deleveraging close report (`adlClose`).
+    AdlClose(Value),
+    /// Liquidation status report (`liquidationStatus`).
+    LiquidationStatus(Value),
+    /// Account snapshot (`accountSnapshot`).
+    AccountSnapshot(Value),
+    /// Open order in account snapshot (`openOrder`).
+    OpenOrder(Value),
+    /// Open trigger in account snapshot (`openTrigger`).
+    OpenTrigger(Value),
+    /// Position update (`position`).
+    Position(Value),
+    /// Expiry settlement cashflow (`settled`).
+    Settled(Value),
+    /// Collateral / cash balance update (`collateral`).
+    Collateral(Value),
+}
+
+/// Parameters for [`WsClient::place_trigger`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlaceTriggerParams {
+    /// Client request correlation ID.
+    pub req_id: u64,
+    /// Client order ID (`>= 1`).
+    pub cl_ord_id: u64,
+    /// Numeric instrument ID.
+    pub instrument: u32,
+    /// Side when fired.
+    pub side: Side,
+    /// Quantity in lots.
+    pub qty: Lots,
+    /// Price source (`last`, `mark`, `index`).
+    pub source: TriggerSource,
+    /// Comparison operator (`atOrAbove`, `atOrBelow`).
+    pub op: TriggerOp,
+    /// Trigger activation price in ticks.
+    pub level: Ticks,
+    /// Child order type (`limit` or `market`).
+    pub ord_type: OrderType,
+    /// Child limit price in ticks (`Ticks(0)` for market).
+    pub price: Ticks,
+    /// Child TIF (`None` for market orders, which serializes as `""`).
+    pub tif: Option<Tif>,
+    /// Reduce-only flag.
+    pub reduce_only: bool,
+    /// OCO partner `clOrdId` (`0` if none).
+    pub oco: u64,
+}
+
+/// Async WebSocket client for Xynthex (`/ws`).
+pub struct WsClient {
+    stream: WebSocketStream<MaybeTlsStream<TcpStream>>,
+    welcome: Value,
+}
+
+impl fmt::Debug for WsClient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WsClient")
+            .field("welcome", &self.welcome)
+            .finish_non_exhaustive()
+    }
+}
+
+impl WsClient {
+    /// Connects to `url` (e.g. `"wss://xynthex.quantstratum.com/ws"`), sends the
+    /// `hello` handshake with `token`, and waits for the `welcome` frame.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::WebSocket`], [`Error::Json`], [`Error::ConnectionClosed`],
+    /// or [`Error::Api`] if the server responds with an `error` frame.
+    pub async fn connect(url: &str, token: &str) -> Result<Self> {
+        let (mut stream, _) = connect_async(url).await?;
+        let hello = ClientMessage::Hello {
+            protocol: WS_PROTOCOL_VERSION,
+            token: token.to_owned(),
+        };
+        let payload = serde_json::to_string(&hello)?;
+        stream.send(Message::Text(payload.into())).await?;
+
+        let mut client = Self {
+            stream,
+            welcome: Value::Null,
+        };
+        match client.next_message().await? {
+            ServerMessage::Welcome(w) => {
+                client.welcome = w;
+                Ok(client)
+            }
+            ServerMessage::Error(e) => Err(Error::Api {
+                status: 400,
+                reason: e.to_string(),
+            }),
+            other => Err(Error::InvalidConfig(format!(
+                "expected welcome frame after hello, got {other:?}"
+            ))),
+        }
+    }
+
+    /// Returns the `welcome` payload received during the handshake.
+    #[must_use]
+    pub fn welcome(&self) -> &Value {
+        &self.welcome
+    }
+
+    /// Sends an arbitrary [`ClientMessage`] as a UTF-8 JSON text frame.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Json`] or [`Error::WebSocket`].
+    pub async fn send_message(&mut self, msg: &ClientMessage) -> Result<()> {
+        let text = serde_json::to_string(msg)?;
+        self.stream.send(Message::Text(text.into())).await?;
+        Ok(())
+    }
+
+    /// Subscribes to a market data or account scope.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Json`] or [`Error::WebSocket`].
+    pub async fn subscribe(
+        &mut self,
+        id: u32,
+        scope: WsScope,
+        instruments: Option<Vec<u32>>,
+    ) -> Result<()> {
+        let inst = if scope == WsScope::Instruments {
+            instruments
+        } else {
+            None
+        };
+        self.send_message(&ClientMessage::Subscribe {
+            id,
+            scope,
+            instruments: inst,
+        })
+        .await
+    }
+
+    /// Unsubscribes from a market data scope.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Json`] or [`Error::WebSocket`].
+    pub async fn unsubscribe(
+        &mut self,
+        id: u32,
+        scope: WsScope,
+        instruments: Option<Vec<u32>>,
+    ) -> Result<()> {
+        let inst = if scope == WsScope::Instruments {
+            instruments
+        } else {
+            None
+        };
+        self.send_message(&ClientMessage::Unsubscribe {
+            id,
+            scope,
+            instruments: inst,
+        })
+        .await
+    }
+
+    /// Opens an order-entry session with the given cancel-on-disconnect mode.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Json`] or [`Error::WebSocket`].
+    pub async fn open_session(&mut self, id: u32, cod: CodMode) -> Result<()> {
+        self.send_message(&ClientMessage::OpenSession { id, cod })
+            .await
+    }
+
+    /// Closes the active order-entry session.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Json`] or [`Error::WebSocket`].
+    pub async fn close_session(&mut self) -> Result<()> {
+        self.send_message(&ClientMessage::CloseSession).await
+    }
+
+    /// Submits a new order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Json`] or [`Error::WebSocket`].
+    #[allow(clippy::too_many_arguments)]
+    pub async fn new_order(
+        &mut self,
+        req_id: u64,
+        cl_ord_id: u64,
+        instrument: u32,
+        side: Side,
+        qty: Lots,
+        ord_type: OrderType,
+        price: Ticks,
+        tif: Tif,
+    ) -> Result<()> {
+        self.send_message(&ClientMessage::NewOrder {
+            req_id,
+            cl_ord_id,
+            instrument,
+            side,
+            qty,
+            ord_type,
+            price,
+            tif,
+        })
+        .await
+    }
+
+    /// Cancels an active order by `orderId` or `clOrdId`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Json`] or [`Error::WebSocket`].
+    pub async fn cancel_order(
+        &mut self,
+        req_id: u64,
+        by: OrderLookupBy,
+        order_id: u64,
+        cl_ord_id: u64,
+    ) -> Result<()> {
+        self.send_message(&ClientMessage::CancelOrder {
+            req_id,
+            by,
+            order_id,
+            cl_ord_id,
+        })
+        .await
+    }
+
+    /// Replaces a resting limit order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Json`] or [`Error::WebSocket`].
+    pub async fn replace_order(
+        &mut self,
+        req_id: u64,
+        by: OrderLookupBy,
+        order_id: u64,
+        cl_ord_id: u64,
+        price: Ticks,
+        qty: Lots,
+    ) -> Result<()> {
+        self.send_message(&ClientMessage::ReplaceOrder {
+            req_id,
+            by,
+            order_id,
+            cl_ord_id,
+            price,
+            qty,
+        })
+        .await
+    }
+
+    /// Requests replay of account execution reports starting at `from`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Json`] or [`Error::WebSocket`].
+    pub async fn report_replay_request(&mut self, req_id: u64, from: u64) -> Result<()> {
+        self.send_message(&ClientMessage::ReportReplayRequest { req_id, from })
+            .await
+    }
+
+    /// Places a conditional trigger order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Json`] or [`Error::WebSocket`].
+    pub async fn place_trigger(&mut self, params: PlaceTriggerParams) -> Result<()> {
+        let tif_str = match params.tif {
+            Some(Tif::Gtc) => "gtc".to_owned(),
+            Some(Tif::Ioc) => "ioc".to_owned(),
+            Some(Tif::Fok) => "fok".to_owned(),
+            None => String::new(),
+        };
+        self.send_message(&ClientMessage::PlaceTrigger {
+            req_id: params.req_id,
+            cl_ord_id: params.cl_ord_id,
+            instrument: params.instrument,
+            side: params.side,
+            qty: params.qty,
+            source: params.source,
+            op: params.op,
+            level: params.level,
+            ord_type: params.ord_type,
+            price: params.price,
+            tif: tif_str,
+            reduce_only: params.reduce_only,
+            oco: params.oco,
+        })
+        .await
+    }
+
+    /// Cancels an active conditional trigger by `clOrdId`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Json`] or [`Error::WebSocket`].
+    pub async fn cancel_trigger(&mut self, req_id: u64, cl_ord_id: u64) -> Result<()> {
+        self.send_message(&ClientMessage::CancelTrigger { req_id, cl_ord_id })
+            .await
+    }
+
+    /// Reads the next server JSON frame, automatically replying to WebSocket Ping frames.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::ConnectionClosed`], [`Error::WebSocket`], or [`Error::Json`].
+    pub async fn next_message(&mut self) -> Result<ServerMessage> {
+        loop {
+            let Some(item) = self.stream.next().await else {
+                return Err(Error::ConnectionClosed);
+            };
+            match item? {
+                Message::Text(text) => {
+                    let parsed = serde_json::from_str::<ServerMessage>(text.as_str())?;
+                    return Ok(parsed);
+                }
+                Message::Ping(payload) => {
+                    self.stream.send(Message::Pong(payload)).await?;
+                }
+                Message::Pong(_) | Message::Frame(_) => {}
+                Message::Close(_) => return Err(Error::ConnectionClosed),
+                Message::Binary(_) => {
+                    return Err(Error::InvalidConfig(
+                        "unexpected binary frame on json websocket".to_owned(),
+                    ));
+                }
+            }
+        }
+    }
+
+    /// Sends a WebSocket close frame.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::WebSocket`].
+    pub async fn close(&mut self) -> Result<()> {
+        self.stream.close(None).await?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn client_frames_serialize_with_camel_case_and_string_integers() {
+        let hello = serde_json::to_value(&ClientMessage::Hello {
+            protocol: 1,
+            token: "abc.def".to_owned(),
+        })
+        .unwrap();
+        assert_eq!(hello["type"], "hello");
+        assert_eq!(hello["protocol"], 1);
+        assert_eq!(hello["token"], "abc.def");
+
+        let sub = serde_json::to_value(&ClientMessage::Subscribe {
+            id: 7,
+            scope: WsScope::All,
+            instruments: None,
+        })
+        .unwrap();
+        assert_eq!(sub["type"], "subscribe");
+        assert_eq!(sub["scope"], "all");
+        assert!(sub.get("instruments").is_none());
+
+        let new_ord = serde_json::to_value(&ClientMessage::NewOrder {
+            req_id: 1,
+            cl_ord_id: 42,
+            instrument: 3,
+            side: Side::Buy,
+            qty: Lots(10),
+            ord_type: OrderType::Limit,
+            price: Ticks(99_500),
+            tif: Tif::Gtc,
+        })
+        .unwrap();
+        assert_eq!(new_ord["type"], "newOrder");
+        assert_eq!(new_ord["reqId"], "1");
+        assert_eq!(new_ord["clOrdId"], "42");
+        assert_eq!(new_ord["qty"], "10");
+        assert_eq!(new_ord["price"], "99500");
+        assert_eq!(new_ord["ordType"], "limit");
+        assert_eq!(new_ord["tif"], "gtc");
+    }
+
+    #[test]
+    fn server_frames_deserialize_all_major_variants() {
+        let samples = [
+            r#"{"type":"welcome","protocol":1,"feed":1}"#,
+            r#"{"type":"bookSnapshot","instrument":1,"levels":[]}"#,
+            r#"{"type":"orderAccepted","orderId":"10","clOrdId":"42"}"#,
+            r#"{"type":"fill","tradeId":"5","qty":"2"}"#,
+            r#"{"type":"triggerAccepted","triggerId":"7"}"#,
+            r#"{"type":"accountSnapshot","account":42}"#,
+            r#"{"type":"liquidationStatus","state":"started"}"#,
+        ];
+        for raw in samples {
+            let parsed = serde_json::from_str::<ServerMessage>(raw).unwrap();
+            assert!(!format!("{parsed:?}").is_empty());
+        }
+    }
+}

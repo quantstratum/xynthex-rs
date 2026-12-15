@@ -1,0 +1,1162 @@
+// SPDX-License-Identifier: MIT
+
+//! SBE Market Data templates (`schemaId = 22617`, `version = 3`, templates
+//! `1..=24`) and async [`SbeMdClient`] over TLS (`xynthex.quantstratum.com:9880`).
+
+use std::fmt;
+
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio_rustls::client::TlsStream;
+
+use crate::error::{Error, Result};
+use crate::sbe::codec::{
+    MD_MAX_FRAME, SBE_HEADER_LEN, SCHEMA_ID_APP, SCHEMA_VERSION_APP, SbeHeader, SbeReader,
+    SbeWriter, encode_md_frame,
+};
+use crate::types::{Dec128, Lots, Ticks, connect_tls};
+
+/// SBE Market Data subscription scope (`Subscribe.scope` / `Unsubscribe.scope`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum SbeScope {
+    /// `0`: Listed instruments only.
+    Instruments = 0,
+    /// `1`: All instruments, including future listings.
+    All = 1,
+    /// `2`: Reference data (index, forwards, fixings, settlements).
+    Reference = 2,
+    /// `3`: Instrument definitions and status only.
+    Definitions = 3,
+}
+
+impl SbeScope {
+    /// Decodes an [`SbeScope`] from its wire `u8`.
+    #[must_use]
+    pub const fn from_wire(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::Instruments),
+            1 => Some(Self::All),
+            2 => Some(Self::Reference),
+            3 => Some(Self::Definitions),
+            _ => None,
+        }
+    }
+
+    /// Returns the wire `u8` value.
+    #[must_use]
+    #[inline]
+    pub const fn to_wire(self) -> u8 {
+        self as u8
+    }
+}
+
+/// One L2 price level inside SBE `BookSnapshot (10)` or `BookDelta (11)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SbeBookLevel {
+    /// `0` = Buy/Bid, `1` = Sell/Ask.
+    pub side: u8,
+    /// Price in integer ticks.
+    pub price: Ticks,
+    /// Quantity in integer lots (`0` removes the level in a delta).
+    pub qty: Lots,
+}
+
+/// Option forward entry inside `RefSnapshot (19)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SbeRefForward {
+    /// Expiry logical timestamp.
+    pub expiry: u64,
+    /// Event timestamp.
+    pub event_t: u64,
+    /// Forward price (`Dec128`).
+    pub value: Dec128,
+}
+
+/// Settlement fixing entry inside `RefSnapshot (19)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SbeRefFixing {
+    /// Expiry logical timestamp.
+    pub expiry: u64,
+    /// Sample index `k`.
+    pub k: u64,
+    /// Fixing value (`Dec128`).
+    pub value: Dec128,
+}
+
+/// Decoded `MdLogonAck (2)` handshake payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MdLogonAck {
+    /// Feed identifier.
+    pub feed: u32,
+    /// Protocol version.
+    pub protocol_version: u32,
+    /// Server heartbeat interval in milliseconds.
+    pub heartbeat_ms: u32,
+    /// Maximum price levels per `BookSnapshot` part.
+    pub snapshot_part_levels: u32,
+    /// Cash quantum decimal exponent (`cashDecimals`).
+    pub cash_decimals: u32,
+    /// Base asset quantum (`xyzQuantum`).
+    pub xyz_quantum: Dec128,
+}
+
+/// All SBE Market Data templates (`1..=24`, Schema `22617`, Version `3`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SbeMdMessage {
+    /// Template `1`: Client logon with Ed25519 token.
+    MdLogon {
+        /// Ed25519 bearer token.
+        token: String,
+    },
+    /// Template `2`: Server logon acknowledgement.
+    MdLogonAck(MdLogonAck),
+    /// Template `3`: Server logon rejection.
+    MdLogonReject {
+        /// Numeric S1 reject code.
+        reason: u16,
+    },
+    /// Template `4`: Client subscribe request.
+    Subscribe {
+        /// Client request ID.
+        request_id: u32,
+        /// Scope code (`0..=3`).
+        scope: u8,
+        /// Instrument IDs (for `scope == 0`).
+        instruments: Vec<u32>,
+    },
+    /// Template `5`: Client unsubscribe request.
+    Unsubscribe {
+        /// Client request ID.
+        request_id: u32,
+        /// Scope code (`0..=3`).
+        scope: u8,
+        /// Instrument IDs (for `scope == 0`).
+        instruments: Vec<u32>,
+    },
+    /// Template `6`: Server subscription acknowledgement.
+    SubscribeAck {
+        /// Echoed request ID.
+        request_id: u32,
+    },
+    /// Template `7`: Server subscription rejection.
+    SubscribeReject {
+        /// Echoed request ID.
+        request_id: u32,
+        /// Numeric S1 reason code.
+        reason: u16,
+        /// Offending instrument ID (or `0`).
+        instrument: u32,
+    },
+    /// Template `8`: Instrument definition.
+    InstrumentDefinition {
+        /// Feed sequence number.
+        feed_seq: u64,
+        /// Release timestamp.
+        release_t: u64,
+        /// Definition sequence number.
+        def_seq: u64,
+        /// Event timestamp.
+        event_t: u64,
+        /// Numeric instrument ID.
+        instrument: u32,
+        /// Symbol ASCII string (up to 32 bytes).
+        symbol: String,
+        /// Product kind (`0` Spot, `1` Future, `2` Perpetual, `3` Option).
+        kind: u8,
+        /// Underlying currency (up to 8 bytes).
+        underlying: String,
+        /// Quote currency (up to 8 bytes).
+        quote: String,
+        /// Settlement currency (up to 8 bytes).
+        settlement: String,
+        /// Contract size (`Dec128`).
+        contract_size: Dec128,
+        /// Tick size (`Dec128`).
+        tick: Dec128,
+        /// Lot size (`Dec128`).
+        lot: Dec128,
+        /// Minimum order quantity in lots.
+        min_qty: Lots,
+        /// Maximum order quantity in lots.
+        max_qty: Lots,
+        /// Fee schedule ID.
+        fee_schedule: u32,
+        /// Expiry timestamp (`0` if undated).
+        expiry: u64,
+        /// Listing timestamp.
+        listing_time: u64,
+        /// Option strike (`Dec128`).
+        strike: Dec128,
+        /// Option right (`0` None, `1` Call, `2` Put).
+        put_call: u8,
+        /// Instrument status (`0` Active, `1` Halted, `2` Settling, `3` Expired).
+        status: u8,
+    },
+    /// Template `9`: Instrument status update.
+    InstrumentStatus {
+        /// Feed sequence number.
+        feed_seq: u64,
+        /// Release timestamp.
+        release_t: u64,
+        /// Definition sequence number.
+        def_seq: u64,
+        /// Event timestamp.
+        event_t: u64,
+        /// Numeric instrument ID.
+        instrument: u32,
+        /// New status code.
+        status: u8,
+    },
+    /// Template `10`: Chunked L2 order book snapshot.
+    BookSnapshot {
+        /// Feed sequence number.
+        feed_seq: u64,
+        /// Release timestamp.
+        release_t: u64,
+        /// Numeric instrument ID.
+        instrument: u32,
+        /// Instrument sequence number.
+        inst_seq: u64,
+        /// Part index (`0`-based).
+        part: u32,
+        /// Non-zero on the final part of the snapshot.
+        last_part: bool,
+        /// L2 levels in this part.
+        levels: Vec<SbeBookLevel>,
+    },
+    /// Template `11`: Incremental L2 order book delta.
+    BookDelta {
+        /// Feed sequence number.
+        feed_seq: u64,
+        /// Release timestamp.
+        release_t: u64,
+        /// Numeric instrument ID.
+        instrument: u32,
+        /// Instrument sequence number.
+        inst_seq: u64,
+        /// Part index.
+        part: u32,
+        /// Non-zero on the final part.
+        last_part: bool,
+        /// L2 level deltas.
+        levels: Vec<SbeBookLevel>,
+    },
+    /// Template `12`: Public trade print.
+    Trade {
+        /// Feed sequence number.
+        feed_seq: u64,
+        /// Release timestamp.
+        release_t: u64,
+        /// Numeric instrument ID.
+        instrument: u32,
+        /// Instrument sequence number.
+        inst_seq: u64,
+        /// Event timestamp.
+        event_t: u64,
+        /// Trade ID.
+        trade_id: u64,
+        /// Trade price in ticks.
+        price: Ticks,
+        /// Trade quantity in lots.
+        qty: Lots,
+        /// Taker side (`0` Buy, `1` Sell).
+        taker_side: u8,
+    },
+    /// Template `13`: Mark price update.
+    Mark {
+        /// Feed sequence number.
+        feed_seq: u64,
+        /// Release timestamp.
+        release_t: u64,
+        /// Numeric instrument ID.
+        instrument: u32,
+        /// Instrument sequence number.
+        inst_seq: u64,
+        /// Event timestamp.
+        event_t: u64,
+        /// Mark price (`Dec128`).
+        value: Dec128,
+        /// Open interest in lots when `hasOpenInterest != 0`.
+        open_interest: Option<Lots>,
+    },
+    /// Template `14`: Perpetual funding rate update.
+    FundingRate {
+        /// Feed sequence number.
+        feed_seq: u64,
+        /// Release timestamp.
+        release_t: u64,
+        /// Numeric instrument ID.
+        instrument: u32,
+        /// Instrument sequence number.
+        inst_seq: u64,
+        /// Event timestamp.
+        event_t: u64,
+        /// Funding rate (`Dec128`).
+        rate: Dec128,
+        /// Premium component (`Dec128`).
+        premium: Dec128,
+        /// Interest component (`Dec128`).
+        interest: Dec128,
+        /// Mark price used (`Dec128`).
+        mark: Dec128,
+    },
+    /// Template `15`: Underlying index value.
+    IndexValue {
+        /// Feed sequence number.
+        feed_seq: u64,
+        /// Release timestamp.
+        release_t: u64,
+        /// Reference sequence number.
+        ref_seq: u64,
+        /// Event timestamp.
+        event_t: u64,
+        /// Index value (`Dec128`).
+        value: Dec128,
+        /// Whether the index is stale.
+        stale: bool,
+    },
+    /// Template `16`: Option forward price.
+    OptionForward {
+        /// Feed sequence number.
+        feed_seq: u64,
+        /// Release timestamp.
+        release_t: u64,
+        /// Reference sequence number.
+        ref_seq: u64,
+        /// Event timestamp.
+        event_t: u64,
+        /// Expiry timestamp.
+        expiry: u64,
+        /// Forward price (`Dec128`).
+        value: Dec128,
+    },
+    /// Template `17`: Settlement fixing sample.
+    Fixing {
+        /// Feed sequence number.
+        feed_seq: u64,
+        /// Release timestamp.
+        release_t: u64,
+        /// Reference sequence number.
+        ref_seq: u64,
+        /// Event timestamp.
+        event_t: u64,
+        /// Expiry timestamp.
+        expiry: u64,
+        /// Sample index `k`.
+        k: u64,
+        /// Fixing value (`Dec128`).
+        value: Dec128,
+    },
+    /// Template `18`: Final expiry settlement price.
+    Settlement {
+        /// Feed sequence number.
+        feed_seq: u64,
+        /// Release timestamp.
+        release_t: u64,
+        /// Reference sequence number.
+        ref_seq: u64,
+        /// Event timestamp.
+        event_t: u64,
+        /// Expiry timestamp.
+        expiry: u64,
+        /// Settlement price (`Dec128`).
+        price: Dec128,
+    },
+    /// Template `19`: Reference data snapshot.
+    RefSnapshot {
+        /// Feed sequence number.
+        feed_seq: u64,
+        /// Release timestamp.
+        release_t: u64,
+        /// Reference sequence number.
+        ref_seq: u64,
+        /// Index event timestamp.
+        index_event_t: u64,
+        /// Index value (`Dec128`).
+        index_value: Dec128,
+        /// Whether index is stale.
+        index_stale: bool,
+        /// Whether an index value is present.
+        has_index: bool,
+        /// Option forward entries.
+        forwards: Vec<SbeRefForward>,
+        /// Settlement fixing entries.
+        fixings: Vec<SbeRefFixing>,
+    },
+    /// Template `20`: Release batch boundary.
+    ReleaseEnd {
+        /// Feed sequence number.
+        feed_seq: u64,
+        /// Release timestamp.
+        release_t: u64,
+    },
+    /// Template `21`: Market data heartbeat.
+    Heartbeat {
+        /// Feed sequence number.
+        feed_seq: u64,
+        /// Release timestamp.
+        release_t: u64,
+    },
+    /// Template `22`: Exchange run status.
+    RunStatus {
+        /// Pacing factor `k` (`Dec128`).
+        k: Dec128,
+        /// Wall-clock lag in nanoseconds.
+        lag_ns: u64,
+        /// Late tick count.
+        late_count: u64,
+        /// Whether the run is sealed.
+        sealed: bool,
+    },
+    /// Template `23`: Exchange run ended.
+    RunEnded {
+        /// Final feed sequence number.
+        feed_seq: u64,
+    },
+    /// Template `24`: End of initial instrument definitions snapshot.
+    DefinitionsEnd {
+        /// Echoed request ID.
+        request_id: u32,
+        /// Definition sequence number.
+        def_seq: u64,
+    },
+}
+
+/// Encodes `MdLogon (1)` into raw SBE bytes (without 4B LE length prefix).
+///
+/// # Errors
+///
+/// Returns [`Error::Overflow`] if `token.len() > u16::MAX`.
+pub fn encode_md_logon(token: &str) -> Result<Vec<u8>> {
+    let mut w = SbeWriter::with_header(app_header(0, 1));
+    w.write_var_bytes(token.as_bytes())?;
+    Ok(w.into_bytes())
+}
+
+/// Encodes `Subscribe (4)` into raw SBE bytes (without 4B LE length prefix).
+///
+/// # Errors
+///
+/// Returns [`Error::Overflow`] if `instruments.len() > u16::MAX`.
+pub fn encode_subscribe(request_id: u32, scope: SbeScope, instruments: &[u32]) -> Result<Vec<u8>> {
+    encode_sub_unsub(4, request_id, scope, instruments)
+}
+
+/// Encodes `Unsubscribe (5)` into raw SBE bytes (without 4B LE length prefix).
+///
+/// # Errors
+///
+/// Returns [`Error::Overflow`] if `instruments.len() > u16::MAX`.
+pub fn encode_unsubscribe(
+    request_id: u32,
+    scope: SbeScope,
+    instruments: &[u32],
+) -> Result<Vec<u8>> {
+    encode_sub_unsub(5, request_id, scope, instruments)
+}
+
+fn encode_sub_unsub(
+    template_id: u16,
+    request_id: u32,
+    scope: SbeScope,
+    instruments: &[u32],
+) -> Result<Vec<u8>> {
+    let mut w = SbeWriter::with_header(app_header(5, template_id));
+    w.write_u32(request_id);
+    w.write_u8(scope.to_wire());
+    w.write_group_header(4, instruments.len())?;
+    for &inst in instruments {
+        w.write_u32(inst);
+    }
+    Ok(w.into_bytes())
+}
+
+/// Decodes any SBE Market Data template (`1..=24`, Schema `22617`) from raw SBE bytes.
+///
+/// # Errors
+///
+/// Returns [`Error::SbeCodec`] if `schemaId != 22617`, the template ID is unknown,
+/// or the buffer is truncated.
+#[allow(clippy::too_many_lines)]
+pub fn decode_md_message(payload: &[u8]) -> Result<SbeMdMessage> {
+    let hdr = SbeHeader::read_from(payload)?;
+    if hdr.schema_id != SCHEMA_ID_APP {
+        return Err(Error::SbeCodec(format!(
+            "invalid sbe-md schema id: expected {SCHEMA_ID_APP}, got {}",
+            hdr.schema_id
+        )));
+    }
+    let block_end = SBE_HEADER_LEN
+        .checked_add(usize::from(hdr.block_length))
+        .ok_or(Error::Overflow("sbe-md block end"))?;
+    let mut r = SbeReader::new(payload);
+    r.seek(SBE_HEADER_LEN)?;
+
+    match hdr.template_id {
+        1 => {
+            r.seek(block_end)?;
+            let token = r.read_var_string()?;
+            Ok(SbeMdMessage::MdLogon { token })
+        }
+        2 => {
+            let feed = r.read_u32()?;
+            let protocol_version = r.read_u32()?;
+            let heartbeat_ms = r.read_u32()?;
+            let snapshot_part_levels = r.read_u32()?;
+            let cash_decimals = r.read_u32()?;
+            let xyz_quantum = r.read_dec128()?;
+            Ok(SbeMdMessage::MdLogonAck(MdLogonAck {
+                feed,
+                protocol_version,
+                heartbeat_ms,
+                snapshot_part_levels,
+                cash_decimals,
+                xyz_quantum,
+            }))
+        }
+        3 => {
+            let reason = r.read_u16()?;
+            Ok(SbeMdMessage::MdLogonReject { reason })
+        }
+        4 | 5 => {
+            let request_id = r.read_u32()?;
+            let scope = r.read_u8()?;
+            r.seek(block_end)?;
+            let (grp_block, count) = r.read_group_header()?;
+            let mut instruments = Vec::with_capacity(usize::from(count));
+            for _ in 0..count {
+                let entry_start = r.position();
+                let inst = r.read_u32()?;
+                instruments.push(inst);
+                let next = entry_start
+                    .checked_add(usize::from(grp_block))
+                    .ok_or(Error::Overflow("sub group offset"))?;
+                r.seek(next)?;
+            }
+            if hdr.template_id == 4 {
+                Ok(SbeMdMessage::Subscribe {
+                    request_id,
+                    scope,
+                    instruments,
+                })
+            } else {
+                Ok(SbeMdMessage::Unsubscribe {
+                    request_id,
+                    scope,
+                    instruments,
+                })
+            }
+        }
+        6 => {
+            let request_id = r.read_u32()?;
+            Ok(SbeMdMessage::SubscribeAck { request_id })
+        }
+        7 => {
+            let request_id = r.read_u32()?;
+            let reason = r.read_u16()?;
+            let instrument = r.read_u32()?;
+            Ok(SbeMdMessage::SubscribeReject {
+                request_id,
+                reason,
+                instrument,
+            })
+        }
+        8 => {
+            let feed_seq = r.read_u64()?;
+            let release_t = r.read_u64()?;
+            let def_seq = r.read_u64()?;
+            let event_t = r.read_u64()?;
+            let instrument = r.read_u32()?;
+            let symbol = r.read_fixed_ascii(32)?;
+            let kind = r.read_u8()?;
+            let underlying = r.read_fixed_ascii(8)?;
+            let quote = r.read_fixed_ascii(8)?;
+            let settlement = r.read_fixed_ascii(8)?;
+            let contract_size = r.read_dec128()?;
+            let tick = r.read_dec128()?;
+            let lot = r.read_dec128()?;
+            let min_qty = Lots(r.read_u64()?);
+            let max_qty = Lots(r.read_u64()?);
+            let fee_schedule = r.read_u32()?;
+            let expiry = r.read_u64()?;
+            let listing_time = r.read_u64()?;
+            let strike = r.read_dec128()?;
+            let put_call = r.read_u8()?;
+            let status = r.read_u8()?;
+            Ok(SbeMdMessage::InstrumentDefinition {
+                feed_seq,
+                release_t,
+                def_seq,
+                event_t,
+                instrument,
+                symbol,
+                kind,
+                underlying,
+                quote,
+                settlement,
+                contract_size,
+                tick,
+                lot,
+                min_qty,
+                max_qty,
+                fee_schedule,
+                expiry,
+                listing_time,
+                strike,
+                put_call,
+                status,
+            })
+        }
+        9 => {
+            let feed_seq = r.read_u64()?;
+            let release_t = r.read_u64()?;
+            let def_seq = r.read_u64()?;
+            let event_t = r.read_u64()?;
+            let instrument = r.read_u32()?;
+            let status = r.read_u8()?;
+            Ok(SbeMdMessage::InstrumentStatus {
+                feed_seq,
+                release_t,
+                def_seq,
+                event_t,
+                instrument,
+                status,
+            })
+        }
+        10 | 11 => {
+            let feed_seq = r.read_u64()?;
+            let release_t = r.read_u64()?;
+            let instrument = r.read_u32()?;
+            let inst_seq = r.read_u64()?;
+            let part = r.read_u32()?;
+            let last_part = r.read_u8()? != 0;
+            r.seek(block_end)?;
+            let (grp_block, count) = r.read_group_header()?;
+            let mut levels = Vec::with_capacity(usize::from(count));
+            for _ in 0..count {
+                let entry_start = r.position();
+                let side = r.read_u8()?;
+                let price = r.read_ticks128()?;
+                let qty = Lots(r.read_u64()?);
+                levels.push(SbeBookLevel { side, price, qty });
+                let next = entry_start
+                    .checked_add(usize::from(grp_block))
+                    .ok_or(Error::Overflow("book level offset"))?;
+                r.seek(next)?;
+            }
+            if hdr.template_id == 10 {
+                Ok(SbeMdMessage::BookSnapshot {
+                    feed_seq,
+                    release_t,
+                    instrument,
+                    inst_seq,
+                    part,
+                    last_part,
+                    levels,
+                })
+            } else {
+                Ok(SbeMdMessage::BookDelta {
+                    feed_seq,
+                    release_t,
+                    instrument,
+                    inst_seq,
+                    part,
+                    last_part,
+                    levels,
+                })
+            }
+        }
+        12 => {
+            let feed_seq = r.read_u64()?;
+            let release_t = r.read_u64()?;
+            let instrument = r.read_u32()?;
+            let inst_seq = r.read_u64()?;
+            let event_t = r.read_u64()?;
+            let trade_id = r.read_u64()?;
+            let price = r.read_ticks128()?;
+            let qty = Lots(r.read_u64()?);
+            let taker_side = r.read_u8()?;
+            Ok(SbeMdMessage::Trade {
+                feed_seq,
+                release_t,
+                instrument,
+                inst_seq,
+                event_t,
+                trade_id,
+                price,
+                qty,
+                taker_side,
+            })
+        }
+        13 => {
+            let feed_seq = r.read_u64()?;
+            let release_t = r.read_u64()?;
+            let instrument = r.read_u32()?;
+            let inst_seq = r.read_u64()?;
+            let event_t = r.read_u64()?;
+            let value = r.read_dec128()?;
+            let open_interest = if hdr.block_length >= 62 {
+                let has_oi = r.read_u8()? != 0;
+                let oi = r.read_u64()?;
+                has_oi.then_some(Lots(oi))
+            } else {
+                None
+            };
+            Ok(SbeMdMessage::Mark {
+                feed_seq,
+                release_t,
+                instrument,
+                inst_seq,
+                event_t,
+                value,
+                open_interest,
+            })
+        }
+        14 => {
+            let feed_seq = r.read_u64()?;
+            let release_t = r.read_u64()?;
+            let instrument = r.read_u32()?;
+            let inst_seq = r.read_u64()?;
+            let event_t = r.read_u64()?;
+            let rate = r.read_dec128()?;
+            let premium = r.read_dec128()?;
+            let interest = r.read_dec128()?;
+            let mark = r.read_dec128()?;
+            Ok(SbeMdMessage::FundingRate {
+                feed_seq,
+                release_t,
+                instrument,
+                inst_seq,
+                event_t,
+                rate,
+                premium,
+                interest,
+                mark,
+            })
+        }
+        15 => {
+            let feed_seq = r.read_u64()?;
+            let release_t = r.read_u64()?;
+            let ref_seq = r.read_u64()?;
+            let event_t = r.read_u64()?;
+            let value = r.read_dec128()?;
+            let stale = r.read_u8()? != 0;
+            Ok(SbeMdMessage::IndexValue {
+                feed_seq,
+                release_t,
+                ref_seq,
+                event_t,
+                value,
+                stale,
+            })
+        }
+        16 => {
+            let feed_seq = r.read_u64()?;
+            let release_t = r.read_u64()?;
+            let ref_seq = r.read_u64()?;
+            let event_t = r.read_u64()?;
+            let expiry = r.read_u64()?;
+            let value = r.read_dec128()?;
+            Ok(SbeMdMessage::OptionForward {
+                feed_seq,
+                release_t,
+                ref_seq,
+                event_t,
+                expiry,
+                value,
+            })
+        }
+        17 => {
+            let feed_seq = r.read_u64()?;
+            let release_t = r.read_u64()?;
+            let ref_seq = r.read_u64()?;
+            let event_t = r.read_u64()?;
+            let expiry = r.read_u64()?;
+            let k = r.read_u64()?;
+            let value = r.read_dec128()?;
+            Ok(SbeMdMessage::Fixing {
+                feed_seq,
+                release_t,
+                ref_seq,
+                event_t,
+                expiry,
+                k,
+                value,
+            })
+        }
+        18 => {
+            let feed_seq = r.read_u64()?;
+            let release_t = r.read_u64()?;
+            let ref_seq = r.read_u64()?;
+            let event_t = r.read_u64()?;
+            let expiry = r.read_u64()?;
+            let price = r.read_dec128()?;
+            Ok(SbeMdMessage::Settlement {
+                feed_seq,
+                release_t,
+                ref_seq,
+                event_t,
+                expiry,
+                price,
+            })
+        }
+        19 => {
+            let feed_seq = r.read_u64()?;
+            let release_t = r.read_u64()?;
+            let ref_seq = r.read_u64()?;
+            let index_event_t = r.read_u64()?;
+            let index_value = r.read_dec128()?;
+            let index_stale = r.read_u8()? != 0;
+            let has_index = r.read_u8()? != 0;
+            r.seek(block_end)?;
+
+            let (fwd_block, fwd_count) = r.read_group_header()?;
+            let mut forwards = Vec::with_capacity(usize::from(fwd_count));
+            for _ in 0..fwd_count {
+                let start = r.position();
+                let expiry = r.read_u64()?;
+                let event_t = r.read_u64()?;
+                let value = r.read_dec128()?;
+                forwards.push(SbeRefForward {
+                    expiry,
+                    event_t,
+                    value,
+                });
+                let next = start
+                    .checked_add(usize::from(fwd_block))
+                    .ok_or(Error::Overflow("ref forward offset"))?;
+                r.seek(next)?;
+            }
+
+            let (fix_block, fix_count) = r.read_group_header()?;
+            let mut fixings = Vec::with_capacity(usize::from(fix_count));
+            for _ in 0..fix_count {
+                let start = r.position();
+                let expiry = r.read_u64()?;
+                let k = r.read_u64()?;
+                let value = r.read_dec128()?;
+                fixings.push(SbeRefFixing { expiry, k, value });
+                let next = start
+                    .checked_add(usize::from(fix_block))
+                    .ok_or(Error::Overflow("ref fixing offset"))?;
+                r.seek(next)?;
+            }
+
+            Ok(SbeMdMessage::RefSnapshot {
+                feed_seq,
+                release_t,
+                ref_seq,
+                index_event_t,
+                index_value,
+                index_stale,
+                has_index,
+                forwards,
+                fixings,
+            })
+        }
+        20 => {
+            let feed_seq = r.read_u64()?;
+            let release_t = r.read_u64()?;
+            Ok(SbeMdMessage::ReleaseEnd {
+                feed_seq,
+                release_t,
+            })
+        }
+        21 => {
+            let feed_seq = r.read_u64()?;
+            let release_t = r.read_u64()?;
+            Ok(SbeMdMessage::Heartbeat {
+                feed_seq,
+                release_t,
+            })
+        }
+        22 => {
+            let k = r.read_dec128()?;
+            let lag_ns = r.read_u64()?;
+            let late_count = r.read_u64()?;
+            let sealed = r.read_u8()? != 0;
+            Ok(SbeMdMessage::RunStatus {
+                k,
+                lag_ns,
+                late_count,
+                sealed,
+            })
+        }
+        23 => {
+            let feed_seq = r.read_u64()?;
+            Ok(SbeMdMessage::RunEnded { feed_seq })
+        }
+        24 => {
+            let request_id = r.read_u32()?;
+            let def_seq = r.read_u64()?;
+            Ok(SbeMdMessage::DefinitionsEnd {
+                request_id,
+                def_seq,
+            })
+        }
+        other => Err(Error::SbeCodec(format!(
+            "unknown sbe-md template id: {other}"
+        ))),
+    }
+}
+
+#[inline]
+const fn app_header(block_length: u16, template_id: u16) -> SbeHeader {
+    SbeHeader {
+        block_length,
+        template_id,
+        schema_id: SCHEMA_ID_APP,
+        version: SCHEMA_VERSION_APP,
+    }
+}
+
+/// Async SBE Market Data client over TLS (`xynthex.quantstratum.com:9880`).
+pub struct SbeMdClient {
+    stream: TlsStream<TcpStream>,
+    logon_ack: MdLogonAck,
+}
+
+impl fmt::Debug for SbeMdClient {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SbeMdClient")
+            .field("logon_ack", &self.logon_ack)
+            .finish_non_exhaustive()
+    }
+}
+
+impl SbeMdClient {
+    /// Connects over TLS to `host:port`, sends `MdLogon (1)` with `token`, and waits
+    /// for `MdLogonAck (2)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Io`], [`Error::Tls`], [`Error::SbeCodec`], [`Error::SbeMdReject`],
+    /// or [`Error::ConnectionClosed`].
+    pub async fn connect(host: &str, port: u16, token: &str) -> Result<Self> {
+        let mut stream = connect_tls(host, port).await?;
+        let logon = encode_md_logon(token)?;
+        let framed = encode_md_frame(&logon)?;
+        stream.write_all(&framed).await?;
+        stream.flush().await?;
+
+        let reply = read_md_frame(&mut stream).await?;
+        match decode_md_message(&reply)? {
+            SbeMdMessage::MdLogonAck(ack) => Ok(Self {
+                stream,
+                logon_ack: ack,
+            }),
+            SbeMdMessage::MdLogonReject { reason } => Err(Error::SbeMdReject { reason }),
+            other => Err(Error::SbeCodec(format!(
+                "expected MdLogonAck after MdLogon, got {other:?}"
+            ))),
+        }
+    }
+
+    /// Returns the [`MdLogonAck`] received during logon.
+    #[must_use]
+    pub const fn logon_ack(&self) -> MdLogonAck {
+        self.logon_ack
+    }
+
+    /// Sends a `Subscribe (4)` frame.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Io`], [`Error::SbeCodec`], or [`Error::Overflow`].
+    pub async fn subscribe(
+        &mut self,
+        request_id: u32,
+        scope: SbeScope,
+        instruments: &[u32],
+    ) -> Result<()> {
+        let raw = encode_subscribe(request_id, scope, instruments)?;
+        let framed = encode_md_frame(&raw)?;
+        self.stream.write_all(&framed).await?;
+        self.stream.flush().await?;
+        Ok(())
+    }
+
+    /// Sends an `Unsubscribe (5)` frame.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Io`], [`Error::SbeCodec`], or [`Error::Overflow`].
+    pub async fn unsubscribe(
+        &mut self,
+        request_id: u32,
+        scope: SbeScope,
+        instruments: &[u32],
+    ) -> Result<()> {
+        let raw = encode_unsubscribe(request_id, scope, instruments)?;
+        let framed = encode_md_frame(&raw)?;
+        self.stream.write_all(&framed).await?;
+        self.stream.flush().await?;
+        Ok(())
+    }
+
+    /// Reads and decodes the next SBE Market Data message from the TLS stream.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::ConnectionClosed`], [`Error::Io`], or [`Error::SbeCodec`].
+    pub async fn next_message(&mut self) -> Result<SbeMdMessage> {
+        let payload = read_md_frame(&mut self.stream).await?;
+        decode_md_message(&payload)
+    }
+}
+
+async fn read_md_frame(stream: &mut TlsStream<TcpStream>) -> Result<Vec<u8>> {
+    let mut len_buf = [0u8; 4];
+    match stream.read_exact(&mut len_buf).await {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+            return Err(Error::ConnectionClosed);
+        }
+        Err(e) => return Err(Error::Io(e)),
+    }
+    let len = usize::try_from(u32::from_le_bytes(len_buf))
+        .map_err(|_| Error::Overflow("sbe-md frame len"))?;
+    if len > MD_MAX_FRAME {
+        return Err(Error::SbeCodec(format!(
+            "sbe-md frame length {len} exceeds max {MD_MAX_FRAME}"
+        )));
+    }
+    let mut payload = vec![0u8; len];
+    match stream.read_exact(&mut payload).await {
+        Ok(_) => Ok(payload),
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Err(Error::ConnectionClosed),
+        Err(e) => Err(Error::Io(e)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn md_logon_and_subscribe_encode_exact_headers_and_round_trip() {
+        let logon = encode_md_logon("tok.123").unwrap();
+        let hdr = SbeHeader::read_from(&logon).unwrap();
+        assert_eq!(hdr.template_id, 1);
+        assert_eq!(hdr.block_length, 0);
+        assert_eq!(hdr.schema_id, SCHEMA_ID_APP);
+        assert_eq!(hdr.version, SCHEMA_VERSION_APP);
+        assert_eq!(
+            decode_md_message(&logon).unwrap(),
+            SbeMdMessage::MdLogon {
+                token: "tok.123".to_owned()
+            }
+        );
+
+        let sub = encode_subscribe(7, SbeScope::Instruments, &[1, 42]).unwrap();
+        let shdr = SbeHeader::read_from(&sub).unwrap();
+        assert_eq!(shdr.template_id, 4);
+        assert_eq!(shdr.block_length, 5);
+        assert_eq!(
+            decode_md_message(&sub).unwrap(),
+            SbeMdMessage::Subscribe {
+                request_id: 7,
+                scope: 0,
+                instruments: vec![1, 42]
+            }
+        );
+    }
+
+    #[test]
+    fn md_book_snapshot_and_trade_and_ref_snapshot_decode_exact_offsets() {
+        // Template 10: BookSnapshot (blockLength = 33) + 1 level (25B)
+        let mut w = SbeWriter::with_header(app_header(33, 10));
+        w.write_u64(100); // feedSeq@0
+        w.write_u64(200); // releaseT@8
+        w.write_u32(7); // instrument@16
+        w.write_u64(55); // instSeq@20
+        w.write_u32(0); // part@28
+        w.write_u8(1); // lastPart@32
+        w.write_group_header(25, 1).unwrap();
+        w.write_u8(0); // side@0
+        w.write_ticks128(Ticks(12_345)); // price@1
+        w.write_u64(99); // qty@17
+        let snap_bytes = w.into_bytes();
+        assert_eq!(snap_bytes.len(), 8 + 33 + 4 + 25);
+        let decoded = decode_md_message(&snap_bytes).unwrap();
+        assert_eq!(
+            decoded,
+            SbeMdMessage::BookSnapshot {
+                feed_seq: 100,
+                release_t: 200,
+                instrument: 7,
+                inst_seq: 55,
+                part: 0,
+                last_part: true,
+                levels: vec![SbeBookLevel {
+                    side: 0,
+                    price: Ticks(12_345),
+                    qty: Lots(99),
+                }],
+            }
+        );
+
+        // Template 12: Trade (blockLength = 69)
+        let mut tw = SbeWriter::with_header(app_header(69, 12));
+        tw.write_u64(101);
+        tw.write_u64(201);
+        tw.write_u32(7);
+        tw.write_u64(56);
+        tw.write_u64(300);
+        tw.write_u64(888);
+        tw.write_ticks128(Ticks(12_350));
+        tw.write_u64(5);
+        tw.write_u8(1);
+        let trade_bytes = tw.into_bytes();
+        assert_eq!(trade_bytes.len(), 8 + 69);
+        assert_eq!(
+            decode_md_message(&trade_bytes).unwrap(),
+            SbeMdMessage::Trade {
+                feed_seq: 101,
+                release_t: 201,
+                instrument: 7,
+                inst_seq: 56,
+                event_t: 300,
+                trade_id: 888,
+                price: Ticks(12_350),
+                qty: Lots(5),
+                taker_side: 1,
+            }
+        );
+
+        // Template 19: RefSnapshot (blockLength = 51) + 1 forward (33B) + 1 fixing (33B)
+        let mut rw = SbeWriter::with_header(app_header(51, 19));
+        rw.write_u64(1);
+        rw.write_u64(2);
+        rw.write_u64(3);
+        rw.write_u64(4);
+        rw.write_dec128(Dec128::from_parts(100_000, 2));
+        rw.write_u8(0);
+        rw.write_u8(1);
+        rw.write_group_header(33, 1).unwrap();
+        rw.write_u64(9_000);
+        rw.write_u64(4);
+        rw.write_dec128(Dec128::from_parts(101_000, 2));
+        rw.write_group_header(33, 1).unwrap();
+        rw.write_u64(9_000);
+        rw.write_u64(1);
+        rw.write_dec128(Dec128::from_parts(100_500, 2));
+        let ref_bytes = rw.into_bytes();
+        assert_eq!(ref_bytes.len(), 8 + 51 + 4 + 33 + 4 + 33);
+        match decode_md_message(&ref_bytes).unwrap() {
+            SbeMdMessage::RefSnapshot {
+                has_index,
+                forwards,
+                fixings,
+                ..
+            } => {
+                assert!(has_index);
+                assert_eq!(forwards.len(), 1);
+                assert_eq!(fixings.len(), 1);
+            }
+            other => panic!("expected RefSnapshot, got {other:?}"),
+        }
+    }
+}

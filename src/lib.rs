@@ -1,0 +1,25 @@
+// SPDX-License-Identifier: MIT
+
+//! Official pure-Rust client library for the Xynthex multi-instrument exchange.
+//!
+//! `xynthex-rs` implements wire-accurate, exact-integer async clients and codecs
+//! for all five Xynthex TLS gateways:
+//!
+//! - [`rest::RestClient`]: HTTPS REST API (`/api/v1/*` and `/auth/config`).
+//! - [`ws::WsClient`]: WSS JSON WebSocket API (`/ws`).
+//! - [`fix::FixClient`]: FIX 4.4 over TLS (`:9878`).
+//! - [`sbe::oe::SbeOeClient`]: SBE 1.0 Order Entry over FIXP + SOFH + TLS (`:9879`).
+//! - [`sbe::md::SbeMdClient`]: SBE 1.0 Market Data over 4-byte LE + TLS (`:9880`).
+
+#![forbid(unsafe_code)]
+#![deny(missing_docs)]
+
+pub mod error;
+pub mod fix;
+pub mod rest;
+pub mod sbe;
+pub mod types;
+pub mod ws;
+
+pub use error::{Error, Result};
+pub use types::{CashQuanta, ClientConfig, Dec128, Lots, ReasonCode, SignedLots, Ticks};
