@@ -249,7 +249,7 @@ impl fmt::Display for Dec128 {
     }
 }
 
-/// Unified Xynthex S1 reason codes (`0..=33`).
+/// Unified Xynthex S1 reason codes (`0..=34`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u16)]
 #[non_exhaustive]
@@ -322,6 +322,8 @@ pub enum ReasonCode {
     PostOnlyWouldCross = 32,
     /// `33`: Reduce-only order would increase position size.
     ReduceOnlyWouldIncrease = 33,
+    /// `34`: Unknown position identifier.
+    UnknownPosition = 34,
 }
 
 impl ReasonCode {
@@ -363,6 +365,7 @@ impl ReasonCode {
             31 => Some(Self::ReduceOnly),
             32 => Some(Self::PostOnlyWouldCross),
             33 => Some(Self::ReduceOnlyWouldIncrease),
+            34 => Some(Self::UnknownPosition),
             _ => None,
         }
     }
@@ -419,6 +422,7 @@ impl ReasonCode {
             Self::ReduceOnly => "ReduceOnly",
             Self::PostOnlyWouldCross => "PostOnlyWouldCross",
             Self::ReduceOnlyWouldIncrease => "ReduceOnlyWouldIncrease",
+            Self::UnknownPosition => "UnknownPosition",
         }
     }
 }
@@ -1297,8 +1301,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn reason_codes_cover_zero_through_thirty_three() {
-        for code in 0..=33u16 {
+    fn reason_codes_cover_zero_through_thirty_four() {
+        for code in 0..=34u16 {
             let reason = ReasonCode::from_code(code).expect("valid S1 code");
             assert_eq!(ReasonCode::from_u16(code), Some(reason));
             assert_eq!(reason.as_u16(), code);
@@ -1320,7 +1324,9 @@ mod tests {
             ReasonCode::ReduceOnlyWouldIncrease.as_str(),
             "ReduceOnlyWouldIncrease"
         );
-        assert_eq!(ReasonCode::from_code(34), None);
+        assert_eq!(ReasonCode::from_u16(34), Some(ReasonCode::UnknownPosition));
+        assert_eq!(ReasonCode::UnknownPosition.as_str(), "UnknownPosition");
+        assert_eq!(ReasonCode::from_code(35), None);
         assert_eq!(ReasonCode::from_code(u16::MAX), None);
     }
 

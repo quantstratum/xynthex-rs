@@ -849,4 +849,43 @@ mod tests {
             ServerMessage::MassCancelRejected(_)
         ));
     }
+
+    #[test]
+    fn collateral_and_account_snapshot_decode_v1_2_1_positions() {
+        let collateral_raw = r#"{
+            "type": "collateral",
+            "seq": "50",
+            "t": "1000",
+            "cash": "1000000",
+            "xyz": "0",
+            "equity": "1000000",
+            "collateral": "1000000",
+            "im": "0",
+            "mm": "0",
+            "positions": [
+                {
+                    "positionId": "1",
+                    "instrument": 1,
+                    "lots": "5",
+                    "basis": "500000",
+                    "entryPrice": "100.0",
+                    "mark": "101.0",
+                    "upnl": "5000",
+                    "realised": "0",
+                    "fees": "100",
+                    "funding": "0"
+                }
+            ]
+        }"#;
+        let parsed = serde_json::from_str::<ServerMessage>(collateral_raw).unwrap();
+        let ServerMessage::Collateral(val) = parsed else {
+            panic!("expected ServerMessage::Collateral");
+        };
+        let rows: Vec<crate::rest::PositionView> =
+            serde_json::from_value(val["positions"].clone()).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].position_id, "1");
+        assert_eq!(rows[0].im, None);
+        assert_eq!(rows[0].greeks, None);
+    }
 }

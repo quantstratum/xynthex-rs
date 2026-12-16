@@ -11,8 +11,8 @@ use serde_json::Value;
 
 use crate::error::{Error, Result};
 use crate::types::{
-    CashQuanta, InstrumentKind, InstrumentStatus, Lots, OrderType, PutCall, Side, Ticks, Tif,
-    TriggerOp, TriggerSource, str_num,
+    CashQuanta, InstrumentKind, InstrumentStatus, Lots, OrderType, PutCall, Side, SignedLots,
+    Ticks, Tif, TriggerOp, TriggerSource, str_num,
 };
 
 /// Public gateway discovery response from `GET /auth/config`.
@@ -875,9 +875,280 @@ pub struct SessionAnswer {
     pub closed: Option<bool>,
 }
 
+/// Account collateral and margin totals from `GET /api/v1/account`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CollateralTotals {
+    /// Collateral view sequence number (advances with mark updates).
+    #[serde(
+        serialize_with = "str_num::serialize_u64",
+        deserialize_with = "str_num::deserialize_u64"
+    )]
+    pub seq: u64,
+    /// Logical timestamp of the collateral view in nanoseconds.
+    #[serde(
+        serialize_with = "str_num::serialize_u64",
+        deserialize_with = "str_num::deserialize_u64"
+    )]
+    pub t: u64,
+    /// USDC cash balance in cash quanta.
+    pub cash: CashQuanta,
+    /// Base asset balance in `xyzQuantum` units.
+    #[serde(
+        serialize_with = "str_num::serialize_i128",
+        deserialize_with = "str_num::deserialize_i128"
+    )]
+    pub xyz: i128,
+    /// Account equity at marks in cash quanta.
+    pub equity: CashQuanta,
+    /// Collateral after haircuts in cash quanta.
+    pub collateral: CashQuanta,
+    /// Initial margin requirement in cash quanta.
+    pub im: CashQuanta,
+    /// Maintenance margin requirement in cash quanta.
+    pub mm: CashQuanta,
+}
+
+/// Account liquidation status record returned by `GET /api/v1/account`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Liquidation {
+    /// Liquidation state (`"started"` or `"ended"`).
+    pub state: String,
+    /// Liquidation outcome (`"none"`, `"recovered"`, `"open"`, `"uncovered"`,
+    /// `"planUnavailable"`, `"closedCovered"`, or `"closedByAdl"`).
+    pub outcome: String,
+    /// Sequence number of the liquidation record.
+    #[serde(
+        serialize_with = "str_num::serialize_u64",
+        deserialize_with = "str_num::deserialize_u64"
+    )]
+    pub seq: u64,
+    /// Logical timestamp in nanoseconds.
+    #[serde(
+        serialize_with = "str_num::serialize_u64",
+        deserialize_with = "str_num::deserialize_u64"
+    )]
+    pub t: u64,
+}
+
+/// Position settled at instrument expiry returned by `GET /api/v1/account`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SettledRow {
+    /// Sequence number of the expiry settlement.
+    #[serde(
+        serialize_with = "str_num::serialize_u64",
+        deserialize_with = "str_num::deserialize_u64"
+    )]
+    pub seq: u64,
+    /// Logical timestamp in nanoseconds.
+    #[serde(
+        serialize_with = "str_num::serialize_u64",
+        deserialize_with = "str_num::deserialize_u64"
+    )]
+    pub t: u64,
+    /// Numeric instrument identifier.
+    pub instrument: u32,
+    /// Signed position lots closed by expiry.
+    pub lots: SignedLots,
+    /// Settlement price as an exact decimal string.
+    pub price: String,
+    /// Cash flow in cash quanta (negative when paid).
+    pub cash: CashQuanta,
+}
+
+/// Black-76 option Greeks as exact decimal strings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Greeks {
+    /// Delta (`dV/dF`) in units of the underlying.
+    pub delta: String,
+    /// Gamma (`d2V/dF2`) in units of the underlying per USDC of forward.
+    pub gamma: String,
+    /// Vega (`dV/dsigma`) in USDC per volatility point (`0.01`).
+    pub vega: String,
+    /// Theta in USDC per day (`1/365` year).
+    pub theta: String,
+}
+
+/// Option position Greeks returned when `includeGreeks=true`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PositionGreeks {
+    /// Forward price used to compute Greeks as an exact decimal string.
+    pub forward: String,
+    /// Implied volatility fraction (absent for intrinsic limit).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iv: Option<String>,
+    /// Greeks per unit of the underlying.
+    pub unit: Greeks,
+    /// Greeks scaled to the open position size.
+    pub position: Greeks,
+}
+
+/// Portfolio-level Greeks summed per underlying when `includeGreeks=true`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UnderlyingGreeks {
+    /// Underlying currency code (for example `"XYZ"`).
+    pub underlying: String,
+    /// Summed delta across selected option and linear positions.
+    pub delta: String,
+    /// Summed gamma across selected option positions.
+    pub gamma: String,
+    /// Summed vega across selected option positions.
+    pub vega: String,
+    /// Summed theta across selected option positions.
+    pub theta: String,
+}
+
+/// Open position view returned by `GET /api/v1/positions`, `GET /api/v1/positions/{positionId}`,
+/// and WebSocket `collateral` / `accountSnapshot` frames.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PositionView {
+    /// Opaque stable position identifier for the run.
+    pub position_id: String,
+    /// Numeric instrument identifier.
+    pub instrument: u32,
+    /// Signed open position quantity in lots.
+    pub lots: SignedLots,
+    /// Signed cash basis of the open position in cash quanta.
+    pub basis: CashQuanta,
+    /// Average entry price in USDC per unit of the underlying (exact decimal string).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry_price: Option<String>,
+    /// Last published mark price in USDC per unit of the underlying (exact decimal string).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mark: Option<String>,
+    /// Unrealised PnL at mark in cash quanta.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upnl: Option<CashQuanta>,
+    /// Cumulative realised PnL in cash quanta.
+    pub realised: CashQuanta,
+    /// Cumulative fees in cash quanta (negative for net rebates).
+    pub fees: CashQuanta,
+    /// Cumulative funding received in cash quanta (negative when paid).
+    pub funding: CashQuanta,
+    /// Initial margin requirement in cash quanta (REST M2 rows only; omitted on WS rows).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub im: Option<CashQuanta>,
+    /// Maintenance margin requirement in cash quanta (REST M2 rows only; omitted on WS rows).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mm: Option<CashQuanta>,
+    /// Option position Greeks (present only on REST when `includeGreeks=true`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub greeks: Option<PositionGreeks>,
+}
+
+/// Response from `GET /api/v1/account`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountAnswer {
+    /// Account record sequence number.
+    #[serde(
+        serialize_with = "str_num::serialize_u64",
+        deserialize_with = "str_num::deserialize_u64"
+    )]
+    pub seq: u64,
+    /// Logical timestamp in nanoseconds.
+    #[serde(
+        serialize_with = "str_num::serialize_u64",
+        deserialize_with = "str_num::deserialize_u64"
+    )]
+    pub t: u64,
+    /// Number of open positions at `seq` (encoded as a JSON integer).
+    pub position_count: u64,
+    /// Last released collateral view totals (`None` before the first view).
+    #[serde(default)]
+    pub collateral: Option<CollateralTotals>,
+    /// Last liquidation status record (`None` when no liquidation occurred).
+    #[serde(default)]
+    pub liquidation: Option<Liquidation>,
+    /// Expiry settlement records, oldest first.
+    #[serde(default)]
+    pub settled: Vec<SettledRow>,
+}
+
+/// Query parameters for `GET /api/v1/positions`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PositionsQuery {
+    /// Optional numeric instrument ID filter.
+    pub instrument: Option<u32>,
+    /// Optional underlying currency code filter (for example `"XYZ"`).
+    pub underlying: Option<String>,
+    /// Optional instrument kind filter (`"spot"`, `"future"`, `"perpetual"`, `"option"`).
+    pub kind: Option<String>,
+    /// Repeatable `positionId` query parameter filter.
+    pub position_ids: Vec<String>,
+    /// Optional comma-separated list of position IDs (`ids`).
+    pub ids: Option<String>,
+    /// Optional page size limit (`1..=1000`).
+    pub limit: Option<u32>,
+    /// Optional opaque pagination cursor from a previous `PositionsAnswer::next`.
+    pub cursor: Option<String>,
+    /// Whether to include Black-76 option Greeks and portfolio underlying totals (`includeGreeks`).
+    pub include_greeks: Option<bool>,
+}
+
+/// Response from `GET /api/v1/positions`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PositionsAnswer {
+    /// Collateral view sequence number.
+    #[serde(
+        serialize_with = "str_num::serialize_u64",
+        deserialize_with = "str_num::deserialize_u64"
+    )]
+    pub seq: u64,
+    /// Logical timestamp of the collateral view in nanoseconds.
+    #[serde(
+        serialize_with = "str_num::serialize_u64",
+        deserialize_with = "str_num::deserialize_u64"
+    )]
+    pub t: u64,
+    /// Page of open positions in instrument order.
+    #[serde(default)]
+    pub positions: Vec<PositionView>,
+    /// Opaque pagination cursor for the next page (`None` on the last page).
+    #[serde(default)]
+    pub next: Option<String>,
+    /// Requested position IDs with no open position (when filtering by `positionId` or `ids`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing: Vec<String>,
+    /// Portfolio Greeks summed per underlying (present when `includeGreeks=true`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub greeks: Option<Vec<UnderlyingGreeks>>,
+}
+
+/// Response from `GET /api/v1/positions/{positionId}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PositionAnswer {
+    /// Collateral view sequence number.
+    #[serde(
+        serialize_with = "str_num::serialize_u64",
+        deserialize_with = "str_num::deserialize_u64"
+    )]
+    pub seq: u64,
+    /// Logical timestamp of the collateral view in nanoseconds.
+    #[serde(
+        serialize_with = "str_num::serialize_u64",
+        deserialize_with = "str_num::deserialize_u64"
+    )]
+    pub t: u64,
+    /// Requested open position.
+    pub position: PositionView,
+}
+
 #[derive(Debug, Deserialize)]
 struct ApiErrorBody {
     reason: String,
+    #[serde(default)]
+    param: Option<String>,
+    #[serde(default)]
+    detail: Option<String>,
 }
 
 /// Async REST client for the Xynthex exchange (`/api/v1/*` and `/auth/config`).
@@ -1234,19 +1505,66 @@ impl RestClient {
             .await
     }
 
-    /// Fetches `GET /api/v1/fills` with optional `from` and `limit` query parameters
+    /// Fetches `GET /api/v1/account` (authenticated).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Http`], [`Error::Api`], or [`Error::Json`].
+    pub async fn account(&self) -> Result<AccountAnswer> {
+        self.get_json("/api/v1/account", &[]).await
+    }
+
+    /// Fetches `GET /api/v1/positions` with optional filters and pagination (authenticated).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Http`], [`Error::Api`], or [`Error::Json`].
+    pub async fn positions(&self, query: &PositionsQuery) -> Result<PositionsAnswer> {
+        let params = build_positions_params(query);
+        self.get_json("/api/v1/positions", &params).await
+    }
+
+    /// Fetches `GET /api/v1/positions/{positionId}` with optional `includeGreeks`
+    /// query parameter (authenticated).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Http`], [`Error::Api`] (for example `404 UnknownPosition`),
+    /// or [`Error::Json`].
+    pub async fn position(
+        &self,
+        position_id: &str,
+        include_greeks: Option<bool>,
+    ) -> Result<PositionAnswer> {
+        let mut params = Vec::new();
+        if let Some(greeks) = include_greeks {
+            params.push(("includeGreeks", greeks.to_string()));
+        }
+        self.get_json(&format!("/api/v1/positions/{position_id}"), &params)
+            .await
+    }
+
+    /// Fetches `GET /api/v1/fills` with optional `from`, `limit`, and `adl` query parameters
     /// (authenticated).
     ///
     /// # Errors
     ///
     /// Returns [`Error::Http`], [`Error::Api`], or [`Error::Json`].
-    pub async fn fills(&self, from: Option<u64>, limit: Option<u32>) -> Result<FillsAnswer> {
+    pub async fn fills(
+        &self,
+        from: Option<u64>,
+        limit: Option<u32>,
+        adl: Option<bool>,
+    ) -> Result<FillsAnswer> {
         let mut params = Vec::new();
         if let Some(f) = from {
             params.push(("from", f.to_string()));
         }
         if let Some(lim) = limit {
             params.push(("limit", lim.to_string()));
+        }
+        if let Some(include_adl) = adl {
+            params.push(("adl", include_adl.to_string()));
         }
         self.get_json("/api/v1/fills", &params).await
     }
@@ -1315,7 +1633,12 @@ impl RestClient {
         let body = resp.text().await?;
         if !status.is_success() {
             let reason = serde_json::from_str::<ApiErrorBody>(&body)
-                .map(|e| e.reason)
+                .map(|e| match (e.param, e.detail) {
+                    (Some(p), Some(d)) => format!("{} (param: {p}, detail: {d})", e.reason),
+                    (Some(p), None) => format!("{} (param: {p})", e.reason),
+                    (None, Some(d)) => format!("{} (detail: {d})", e.reason),
+                    (None, None) => e.reason,
+                })
                 .unwrap_or(body);
             return Err(Error::Api {
                 status: status.as_u16(),
@@ -1325,6 +1648,35 @@ impl RestClient {
         let parsed = serde_json::from_str::<T>(&body)?;
         Ok(parsed)
     }
+}
+
+fn build_positions_params(query: &PositionsQuery) -> Vec<(&'static str, String)> {
+    let mut params = Vec::new();
+    if let Some(inst) = query.instrument {
+        params.push(("instrument", inst.to_string()));
+    }
+    if let Some(underlying) = &query.underlying {
+        params.push(("underlying", underlying.clone()));
+    }
+    if let Some(kind) = &query.kind {
+        params.push(("kind", kind.clone()));
+    }
+    for pid in &query.position_ids {
+        params.push(("positionId", pid.clone()));
+    }
+    if let Some(ids) = &query.ids {
+        params.push(("ids", ids.clone()));
+    }
+    if let Some(limit) = query.limit {
+        params.push(("limit", limit.to_string()));
+    }
+    if let Some(cursor) = &query.cursor {
+        params.push(("cursor", cursor.clone()));
+    }
+    if let Some(include_greeks) = query.include_greeks {
+        params.push(("includeGreeks", include_greeks.to_string()));
+    }
+    params
 }
 
 fn build_candle_params(query: &CandleQuery) -> Vec<(&'static str, String)> {
@@ -1677,7 +2029,7 @@ mod tests {
         let fills_resp = r#"{"fills":[{"tradeId":"1"}],"through":"10","latest":"12","oldest":"1"}"#;
         let (base, handle) = spawn_mock_http("200 OK", fills_resp).await;
         let client = RestClient::new(base, Some("tok")).unwrap();
-        let fills = client.fills(Some(1), Some(50)).await.unwrap();
+        let fills = client.fills(Some(1), Some(50), None).await.unwrap();
         assert_eq!(fills.through, 10);
         assert_eq!(fills.latest, 12);
         assert_eq!(fills.oldest, Some(1));
@@ -1738,6 +2090,215 @@ mod tests {
                 status: 429,
                 ref reason
             } if reason == "RateLimited"
+        ));
+    }
+
+    #[tokio::test]
+    async fn rest_v1_2_1_account_positions_fills_adl_and_error_body() {
+        // GET /api/v1/account
+        let account_resp = r#"{
+            "seq": "120",
+            "t": "9000000",
+            "positionCount": 2,
+            "collateral": {
+                "seq": "125",
+                "t": "9001000",
+                "cash": "500000000",
+                "xyz": "10000",
+                "equity": "512000000",
+                "collateral": "510000000",
+                "im": "40000000",
+                "mm": "20000000"
+            },
+            "liquidation": {
+                "state": "ended",
+                "outcome": "recovered",
+                "seq": "110",
+                "t": "8500000"
+            },
+            "settled": [
+                {
+                    "seq": "100",
+                    "t": "8000000",
+                    "instrument": 9,
+                    "lots": "-5",
+                    "price": "1050.25",
+                    "cash": "-2500000"
+                }
+            ]
+        }"#;
+        let (base, handle) = spawn_mock_http("200 OK", account_resp).await;
+        let client = RestClient::new(base, Some("tok")).unwrap();
+        let acct = client.account().await.unwrap();
+        assert_eq!(acct.seq, 120);
+        assert_eq!(acct.t, 9_000_000);
+        assert_eq!(acct.position_count, 2);
+        let coll = acct.collateral.expect("collateral present");
+        assert_eq!(coll.seq, 125);
+        assert_eq!(coll.cash, CashQuanta(500_000_000));
+        assert_eq!(coll.xyz, 10_000);
+        assert_eq!(coll.im, CashQuanta(40_000_000));
+        assert_eq!(coll.mm, CashQuanta(20_000_000));
+        let liq = acct.liquidation.expect("liquidation present");
+        assert_eq!(liq.state, "ended");
+        assert_eq!(liq.outcome, "recovered");
+        assert_eq!(acct.settled.len(), 1);
+        assert_eq!(acct.settled[0].lots, SignedLots(-5));
+        assert_eq!(acct.settled[0].price, "1050.25");
+        assert_eq!(acct.settled[0].cash, CashQuanta(-2_500_000));
+        assert!(
+            handle
+                .await
+                .unwrap()
+                .starts_with("GET /api/v1/account HTTP/1.1")
+        );
+
+        // GET /api/v1/positions with all query parameters
+        let positions_resp = r#"{
+            "seq": "125",
+            "t": "9001000",
+            "positions": [
+                {
+                    "positionId": "7",
+                    "instrument": 7,
+                    "lots": "10",
+                    "basis": "15000000",
+                    "entryPrice": "15.000000000000",
+                    "mark": "16.50",
+                    "upnl": "1500000",
+                    "realised": "0",
+                    "fees": "15000",
+                    "funding": "0",
+                    "im": "0",
+                    "mm": "0",
+                    "greeks": {
+                        "forward": "1000.0",
+                        "iv": "0.65",
+                        "unit": {
+                            "delta": "0.52",
+                            "gamma": "0.002",
+                            "vega": "1.10",
+                            "theta": "-0.45"
+                        },
+                        "position": {
+                            "delta": "5.20",
+                            "gamma": "0.02",
+                            "vega": "11.0",
+                            "theta": "-4.5"
+                        }
+                    }
+                }
+            ],
+            "next": "cursor-abc",
+            "missing": ["999"],
+            "greeks": [
+                {
+                    "underlying": "XYZ",
+                    "delta": "5.20",
+                    "gamma": "0.02",
+                    "vega": "11.0",
+                    "theta": "-4.5"
+                }
+            ]
+        }"#;
+        let (base, handle) = spawn_mock_http("200 OK", positions_resp).await;
+        let client = RestClient::new(base, Some("tok")).unwrap();
+        let query = PositionsQuery {
+            instrument: Some(7),
+            underlying: Some("XYZ".to_owned()),
+            kind: Some("option".to_owned()),
+            position_ids: vec!["7".to_owned(), "8".to_owned()],
+            ids: Some("999".to_owned()),
+            limit: Some(50),
+            cursor: Some("cur0".to_owned()),
+            include_greeks: Some(true),
+        };
+        let pos_ans = client.positions(&query).await.unwrap();
+        assert_eq!(pos_ans.seq, 125);
+        assert_eq!(pos_ans.positions.len(), 1);
+        assert_eq!(pos_ans.positions[0].position_id, "7");
+        assert_eq!(pos_ans.positions[0].lots, SignedLots(10));
+        assert_eq!(
+            pos_ans.positions[0].greeks.as_ref().unwrap().iv.as_deref(),
+            Some("0.65")
+        );
+        assert_eq!(pos_ans.next.as_deref(), Some("cursor-abc"));
+        assert_eq!(pos_ans.missing, vec!["999".to_owned()]);
+        assert_eq!(pos_ans.greeks.as_ref().unwrap().len(), 1);
+        assert_eq!(pos_ans.greeks.as_ref().unwrap()[0].underlying, "XYZ");
+        let req = handle.await.unwrap();
+        assert!(req.starts_with(
+            "GET /api/v1/positions?instrument=7&underlying=XYZ&kind=option&positionId=7&positionId=8&ids=999&limit=50&cursor=cur0&includeGreeks=true HTTP/1.1"
+        ));
+
+        // GET /api/v1/positions/{positionId}?includeGreeks=true
+        let position_resp = r#"{
+            "seq": "125",
+            "t": "9001000",
+            "position": {
+                "positionId": "7",
+                "instrument": 7,
+                "lots": "10",
+                "basis": "15000000",
+                "realised": "0",
+                "fees": "15000",
+                "funding": "0"
+            }
+        }"#;
+        let (base, handle) = spawn_mock_http("200 OK", position_resp).await;
+        let client = RestClient::new(base, Some("tok")).unwrap();
+        let single = client.position("7", Some(true)).await.unwrap();
+        assert_eq!(single.seq, 125);
+        assert_eq!(single.position.position_id, "7");
+        assert!(single.position.greeks.is_none());
+        assert!(
+            handle
+                .await
+                .unwrap()
+                .starts_with("GET /api/v1/positions/7?includeGreeks=true HTTP/1.1")
+        );
+
+        // GET /api/v1/positions/{positionId} -> 404 UnknownPosition
+        let (base, _) = spawn_mock_http("404 Not Found", r#"{"reason":"UnknownPosition"}"#).await;
+        let client = RestClient::new(base, Some("tok")).unwrap();
+        let err = client.position("999999", None).await.unwrap_err();
+        assert!(matches!(
+            err,
+            Error::Api {
+                status: 404,
+                ref reason
+            } if reason == "UnknownPosition"
+        ));
+
+        // GET /api/v1/fills?adl=true
+        let fills_resp = r#"{"fills":[],"through":"10","latest":"10"}"#;
+        let (base, handle) = spawn_mock_http("200 OK", fills_resp).await;
+        let client = RestClient::new(base, Some("tok")).unwrap();
+        let _ = client.fills(None, Some(25), Some(true)).await.unwrap();
+        assert!(
+            handle
+                .await
+                .unwrap()
+                .starts_with("GET /api/v1/fills?limit=25&adl=true HTTP/1.1")
+        );
+
+        // ErrorBody with param and detail
+        let err_body = r#"{"reason":"Unsupported","param":"limit","detail":"1 to 1000"}"#;
+        let (base, _) = spawn_mock_http("400 Bad Request", err_body).await;
+        let client = RestClient::new(base, Some("tok")).unwrap();
+        let err = client
+            .positions(&PositionsQuery {
+                limit: Some(5000),
+                ..PositionsQuery::default()
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            Error::Api {
+                status: 400,
+                ref reason
+            } if reason == "Unsupported (param: limit, detail: 1 to 1000)"
         ));
     }
 }
