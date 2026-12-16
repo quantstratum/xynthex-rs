@@ -3,6 +3,7 @@
 [![License](https://img.shields.io/badge/license-MIT-blue)](./LICENSE)
 [![Crates.io](https://img.shields.io/crates/v/xynthex-rs)](https://crates.io/crates/xynthex-rs)
 [![Release](https://img.shields.io/github/v/release/quantstratum/xynthex-rs)](https://github.com/quantstratum/xynthex-rs/releases)
+[![Xynthex Server](https://img.shields.io/badge/xynthex%20server-v1.1.4-purple)](https://github.com/quantstratum/xynthex/releases/tag/v1.1.4)
 [![Rust](https://img.shields.io/badge/rust-1.100.1%2B-orange.svg)](./rust-toolchain.toml)
 [![Stars](https://img.shields.io/github/stars/quantstratum/xynthex-rs.svg)](https://github.com/quantstratum/xynthex-rs/stargazers)
 [![Issues](https://img.shields.io/github/issues/quantstratum/xynthex-rs.svg)](https://github.com/quantstratum/xynthex-rs/issues)
@@ -15,6 +16,15 @@
 Official pure-Rust client library (`#![forbid(unsafe_code)]`) for the [Xynthex](https://github.com/quantstratum/xynthex) deterministic multi-instrument exchange.
 
 `xynthex-rs` provides strongly typed, exact-integer async clients and wire-accurate binary/text codecs for all five Xynthex TLS gateways: **REST**, **WebSocket**, **FIX 4.4**, **SBE Market Data**, and **SBE Order Entry (FIXP)**. Every price, quantity, position, and cash balance uses exact fixed-point integer representations (`Ticks`, `Lots`, `SignedLots`, `CashQuanta`, `Dec128`) with zero `f64` arithmetic across the entire crate.
+
+## Server Compatibility
+
+The target Xynthex server version is pinned in [`XYNTHEX_VERSION`](./XYNTHEX_VERSION) and exposed at compile time via `xynthex_rs::XYNTHEX_SERVER_VERSION`.
+
+| `xynthex-rs` | Xynthex Server | OpenAPI | SBE Schema | FIX 4.4 |
+|---|---|---|---|---|
+| `0.2.x` | `1.1.4` | `1.1.4` (20 paths) | `22617` v4 / FIXP `2748` v0 | `FIX.4.4` + `q`/`r`/`20021` |
+| `0.1.x` | `1.0.12` to `1.0.13` | `1.0.12` (14 paths) | `22617` v3 / FIXP `2748` v0 | `FIX.4.4` |
 
 ## Key Features
 

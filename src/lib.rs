@@ -21,6 +21,9 @@ pub mod sbe;
 pub mod types;
 pub mod ws;
 
+/// Target Xynthex server release that this client version is built and verified against.
+pub const XYNTHEX_SERVER_VERSION: &str = "1.1.4";
+
 pub use error::{Error, Result};
 pub use types::{
     CancelReason, CashQuanta, ClientConfig, Dec128, ExecInst, Lots, MassCancelOutcome,
