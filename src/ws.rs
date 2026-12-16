@@ -20,6 +20,11 @@ use crate::types::{
 /// WebSocket protocol version sent in `hello`.
 pub const WS_PROTOCOL_VERSION: u32 = 1;
 
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 /// Subscription scope for WebSocket `subscribe` and `unsubscribe` frames.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -106,6 +111,30 @@ pub enum ClientMessage {
         price: Ticks,
         /// Time-in-force policy.
         tif: Tif,
+        /// Post-only constraint (omitted when false).
+        #[serde(default, skip_serializing_if = "is_false")]
+        post_only: bool,
+        /// Reduce-only constraint (omitted when false).
+        #[serde(default, skip_serializing_if = "is_false")]
+        reduce_only: bool,
+    },
+    /// Cancel open orders (and optionally triggers) matching scope and side.
+    MassCancel {
+        /// Client request correlation ID.
+        #[serde(
+            serialize_with = "str_num::serialize_u64",
+            deserialize_with = "str_num::deserialize_u64"
+        )]
+        req_id: u64,
+        /// Optional instrument filter (`None` cancels across all instruments).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        instrument: Option<u32>,
+        /// Optional side filter (`None` cancels both sides).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        side: Option<Side>,
+        /// Whether to also cancel matching conditional triggers.
+        #[serde(default, skip_serializing_if = "is_false")]
+        triggers: bool,
     },
     /// Cancel an active order by `orderId` or `clOrdId`.
     CancelOrder {
@@ -294,6 +323,10 @@ pub enum ServerMessage {
     ReplaceRejected(Value),
     /// Order cancel rejected report (`cancelRejected`).
     CancelRejected(Value),
+    /// Mass cancel applied report (`massCancelReport`).
+    MassCancelReport(Value),
+    /// Mass cancel rejected report (`massCancelRejected`).
+    MassCancelRejected(Value),
     /// Edge-level pre-core rejection (`edgeReject`).
     EdgeReject(Value),
     /// Account report replay gap notice (`replayGap`).
@@ -328,6 +361,31 @@ pub enum ServerMessage {
     Settled(Value),
     /// Collateral / cash balance update (`collateral`).
     Collateral(Value),
+}
+
+/// Parameters for [`WsClient::new_order`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NewOrderRequest {
+    /// Client request correlation ID.
+    pub req_id: u64,
+    /// Unique client order ID (`>= 1`).
+    pub cl_ord_id: u64,
+    /// Numeric instrument ID.
+    pub instrument: u32,
+    /// Order side.
+    pub side: Side,
+    /// Order quantity in lots.
+    pub qty: Lots,
+    /// Order type (`limit` or `market`).
+    pub ord_type: OrderType,
+    /// Limit price in ticks (`Ticks(0)` for market orders).
+    pub price: Ticks,
+    /// Time-in-force policy.
+    pub tif: Tif,
+    /// Post-only constraint (omitted on the wire when false).
+    pub post_only: bool,
+    /// Reduce-only constraint (omitted on the wire when false).
+    pub reduce_only: bool,
 }
 
 /// Parameters for [`WsClient::place_trigger`].
@@ -500,27 +558,39 @@ impl WsClient {
     /// # Errors
     ///
     /// Returns [`Error::Json`] or [`Error::WebSocket`].
-    #[allow(clippy::too_many_arguments)]
-    pub async fn new_order(
+    pub async fn new_order(&mut self, req: NewOrderRequest) -> Result<()> {
+        self.send_message(&ClientMessage::NewOrder {
+            req_id: req.req_id,
+            cl_ord_id: req.cl_ord_id,
+            instrument: req.instrument,
+            side: req.side,
+            qty: req.qty,
+            ord_type: req.ord_type,
+            price: req.price,
+            tif: req.tif,
+            post_only: req.post_only,
+            reduce_only: req.reduce_only,
+        })
+        .await
+    }
+
+    /// Cancels open orders (and optionally triggers) matching `instrument` and `side`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Json`] or [`Error::WebSocket`].
+    pub async fn mass_cancel(
         &mut self,
         req_id: u64,
-        cl_ord_id: u64,
-        instrument: u32,
-        side: Side,
-        qty: Lots,
-        ord_type: OrderType,
-        price: Ticks,
-        tif: Tif,
+        instrument: Option<u32>,
+        side: Option<Side>,
+        triggers: bool,
     ) -> Result<()> {
-        self.send_message(&ClientMessage::NewOrder {
+        self.send_message(&ClientMessage::MassCancel {
             req_id,
-            cl_ord_id,
             instrument,
             side,
-            qty,
-            ord_type,
-            price,
-            tif,
+            triggers,
         })
         .await
     }
@@ -695,6 +765,8 @@ mod tests {
             ord_type: OrderType::Limit,
             price: Ticks(99_500),
             tif: Tif::Gtc,
+            post_only: false,
+            reduce_only: false,
         })
         .unwrap();
         assert_eq!(new_ord["type"], "newOrder");
@@ -704,6 +776,50 @@ mod tests {
         assert_eq!(new_ord["price"], "99500");
         assert_eq!(new_ord["ordType"], "limit");
         assert_eq!(new_ord["tif"], "gtc");
+        assert!(new_ord.get("postOnly").is_none());
+        assert!(new_ord.get("reduceOnly").is_none());
+
+        let flagged_ord = serde_json::to_value(&ClientMessage::NewOrder {
+            req_id: 2,
+            cl_ord_id: 43,
+            instrument: 3,
+            side: Side::Sell,
+            qty: Lots(5),
+            ord_type: OrderType::Limit,
+            price: Ticks(100_000),
+            tif: Tif::Gtc,
+            post_only: true,
+            reduce_only: true,
+        })
+        .unwrap();
+        assert_eq!(flagged_ord["postOnly"], true);
+        assert_eq!(flagged_ord["reduceOnly"], true);
+
+        let mc = serde_json::to_value(&ClientMessage::MassCancel {
+            req_id: 99,
+            instrument: Some(3),
+            side: Some(Side::Buy),
+            triggers: true,
+        })
+        .unwrap();
+        assert_eq!(mc["type"], "massCancel");
+        assert_eq!(mc["reqId"], "99");
+        assert_eq!(mc["instrument"], 3);
+        assert_eq!(mc["side"], "buy");
+        assert_eq!(mc["triggers"], true);
+
+        let mc_all = serde_json::to_value(&ClientMessage::MassCancel {
+            req_id: 100,
+            instrument: None,
+            side: None,
+            triggers: false,
+        })
+        .unwrap();
+        assert_eq!(mc_all["type"], "massCancel");
+        assert_eq!(mc_all["reqId"], "100");
+        assert!(mc_all.get("instrument").is_none());
+        assert!(mc_all.get("side").is_none());
+        assert!(mc_all.get("triggers").is_none());
     }
 
     #[test]
@@ -713,6 +829,9 @@ mod tests {
             r#"{"type":"bookSnapshot","instrument":1,"levels":[]}"#,
             r#"{"type":"orderAccepted","orderId":"10","clOrdId":"42"}"#,
             r#"{"type":"fill","tradeId":"5","qty":"2"}"#,
+            r#"{"type":"orderDone","orderId":"10","cancelReason":"reduceOnly"}"#,
+            r#"{"type":"massCancelReport","acctSeq":"12","seq":"30","index":0,"t":"1000","session":5,"replayed":false,"reqRef":"99","reqSession":5,"instrument":3,"side":"buy","triggers":true,"orders":2,"triggersCancelled":1}"#,
+            r#"{"type":"massCancelRejected","acctSeq":"13","seq":"31","index":0,"t":"1001","session":5,"replayed":false,"reqRef":"100","reqSession":5,"instrument":99,"side":null,"triggers":false,"reason":"UnknownInstrument"}"#,
             r#"{"type":"triggerAccepted","triggerId":"7"}"#,
             r#"{"type":"accountSnapshot","account":42}"#,
             r#"{"type":"liquidationStatus","state":"started"}"#,
@@ -721,5 +840,13 @@ mod tests {
             let parsed = serde_json::from_str::<ServerMessage>(raw).unwrap();
             assert!(!format!("{parsed:?}").is_empty());
         }
+        assert!(matches!(
+            serde_json::from_str::<ServerMessage>(samples[5]).unwrap(),
+            ServerMessage::MassCancelReport(_)
+        ));
+        assert!(matches!(
+            serde_json::from_str::<ServerMessage>(samples[6]).unwrap(),
+            ServerMessage::MassCancelRejected(_)
+        ));
     }
 }

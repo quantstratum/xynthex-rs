@@ -28,8 +28,11 @@ pub const SBE_HEADER_LEN: usize = 8;
 /// Xynthex application SBE schema ID (`22617`).
 pub const SCHEMA_ID_APP: u16 = 22_617;
 
-/// Xynthex application SBE schema version (`3`).
-pub const SCHEMA_VERSION_APP: u16 = 3;
+/// Xynthex application SBE schema version (`4`).
+pub const SCHEMA_VERSION_APP: u16 = 4;
+
+/// Alias for [`SCHEMA_VERSION_APP`] (`4`).
+pub const SBE_SCHEMA_VERSION: u16 = SCHEMA_VERSION_APP;
 
 /// FIXP session SBE schema ID (`2748`).
 pub const SCHEMA_ID_FIXP: u16 = 2_748;
@@ -46,7 +49,7 @@ pub struct SbeHeader {
     pub template_id: u16,
     /// Schema identifier (`22617` for app, `2748` for FIXP).
     pub schema_id: u16,
-    /// Schema version (`3` for app, `0` for FIXP).
+    /// Schema version (`4` for app, `0` for FIXP).
     pub version: u16,
 }
 

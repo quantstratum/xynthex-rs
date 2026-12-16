@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 
-//! SBE Order Entry templates (`schemaId = 22617`, `version = 3`, templates
-//! `100..=129`) and async [`SbeOeClient`] over FIXP + SOFH + TLS
+//! SBE Order Entry templates (`schemaId = 22617`, `version = 4`, templates
+//! `100..=130`) and async [`SbeOeClient`] over FIXP + SOFH + TLS
 //! (`xynthex.quantstratum.com:9879`).
 
 use std::fmt;
@@ -18,8 +18,8 @@ use crate::sbe::codec::{
 };
 use crate::sbe::fixp::{FixpMessage, FlowType};
 use crate::types::{
-    CashQuanta, CodMode, Dec128, Lots, OrderLookupBy, OrderType, Side, SignedLots, Ticks, Tif,
-    TriggerOp, TriggerSource, connect_tls,
+    CashQuanta, CodMode, Dec128, ExecInst, Lots, MassCancelScope, MassCancelSide, OrderLookupBy,
+    OrderType, Side, SignedLots, Ticks, Tif, TriggerOp, TriggerSource, connect_tls,
 };
 
 /// Common 33-byte report header (`RPT_HDR`) present on account reports.
@@ -91,7 +91,7 @@ pub struct SbePlaceTrigger {
     pub oco: u64,
 }
 
-/// All SBE Order Entry templates (`100..=129`, Schema `22617`, Version `3`).
+/// All SBE Order Entry templates (`100..=130`, Schema `22617`, Version `4`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum SbeOeMessage {
@@ -120,6 +120,8 @@ pub enum SbeOeMessage {
         price: Ticks,
         /// Time-in-force (`0` GTC, `1` IOC, `2` FOK).
         tif: u8,
+        /// Execution instruction bitflags (`0x01` post-only, `0x02` reduce-only; v4 `@39`).
+        exec_inst: u8,
     },
     /// Template `102`: Cancel order request.
     CancelOrder {
@@ -179,6 +181,17 @@ pub enum SbeOeMessage {
     CancelTrigger {
         /// Client order ID of the trigger to cancel.
         cl_ord_id: u64,
+    },
+    /// Template `107`: Mass cancel request (v4).
+    MassCancel {
+        /// Mass cancel scope (`0` All, `1` Instrument).
+        scope: u8,
+        /// Instrument ID (`0` when `scope == 0`).
+        instrument: u32,
+        /// Side filter (`0` Buy, `1` Sell, `2` Both).
+        side: u8,
+        /// Whether to cancel matching conditional triggers as well.
+        triggers: bool,
     },
     /// Template `110`: Session metadata pushed immediately after establishment.
     SessionInfo {
@@ -240,7 +253,7 @@ pub enum SbeOeMessage {
         hdr: OrderReportHeader,
         /// Terminal state code.
         terminal: u8,
-        /// Cancel reason code (`0..=9`).
+        /// Cancel reason code (`0..=10`).
         cancel_reason: u8,
     },
     /// Template `115`: Order replaced report.
@@ -426,6 +439,31 @@ pub enum SbeOeMessage {
         /// Exchange trigger ID.
         trigger_id: u64,
     },
+    /// Template `130`: Mass cancel report (v4).
+    MassCancelReport {
+        /// Common report header (`@0..33`).
+        rpt: ReportHeader,
+        /// Request reference (`reqRef@33`).
+        req_ref: u64,
+        /// Originating session ID (`reqSession@41`).
+        req_session: u32,
+        /// Mass cancel scope (`0` All, `1` Instrument, `scope@45`).
+        scope: u8,
+        /// Instrument ID (`instrument@46`).
+        instrument: u32,
+        /// Side filter (`0` Buy, `1` Sell, `2` Both, `side@50`).
+        side: u8,
+        /// Whether triggers were included (`triggers@51`).
+        triggers: bool,
+        /// Outcome code (`0` Applied, `1` Rejected, `outcome@52`).
+        outcome: u8,
+        /// Number of open orders cancelled (`orders@53`).
+        orders: u32,
+        /// Number of conditional triggers cancelled (`triggersCancelled@57`).
+        triggers_cancelled: u32,
+        /// Unified S1 reason code on reject (`reason@61`).
+        reason: u16,
+    },
 }
 
 /// Inbound message received on an [`SbeOeClient`] connection (either FIXP session
@@ -451,8 +489,9 @@ pub fn encode_credentials(account: u32, cod: CodMode, secret: &str) -> Result<Ve
     Ok(w.into_bytes())
 }
 
-/// Encodes `NewOrder (101)` (block 39).
+/// Encodes `NewOrder (101)` (v4, block 40).
 #[must_use]
+#[allow(clippy::too_many_arguments)]
 pub fn encode_new_order(
     cl_ord_id: u64,
     instrument: u32,
@@ -461,8 +500,9 @@ pub fn encode_new_order(
     ord_type: OrderType,
     price: Ticks,
     tif: Tif,
+    exec_inst: ExecInst,
 ) -> Vec<u8> {
-    let mut w = SbeWriter::with_header(app_header(39, 101));
+    let mut w = SbeWriter::with_header(app_header(40, 101));
     w.write_u64(cl_ord_id);
     w.write_u32(instrument);
     w.write_u8(side.to_sbe());
@@ -470,6 +510,7 @@ pub fn encode_new_order(
     w.write_u8(ord_type.to_sbe());
     w.write_ticks128(price);
     w.write_u8(tif.to_sbe());
+    w.write_u8(exec_inst.to_sbe());
     w.into_bytes()
 }
 
@@ -536,7 +577,23 @@ pub fn encode_cancel_trigger(cl_ord_id: u64) -> Vec<u8> {
     w.into_bytes()
 }
 
-/// Decodes any SBE Order Entry template (`100..=129`, Schema `22617`) from raw SBE bytes.
+/// Encodes `MassCancel (107)` (v4, block 7).
+#[must_use]
+pub fn encode_mass_cancel(
+    scope: MassCancelScope,
+    instrument: u32,
+    side: MassCancelSide,
+    triggers: bool,
+) -> Vec<u8> {
+    let mut w = SbeWriter::with_header(app_header(7, 107));
+    w.write_u8(scope.to_sbe());
+    w.write_u32(instrument);
+    w.write_u8(side.to_sbe());
+    w.write_u8(u8::from(triggers));
+    w.into_bytes()
+}
+
+/// Decodes any SBE Order Entry template (`100..=130`, Schema `22617`) from raw SBE bytes.
 ///
 /// # Errors
 ///
@@ -577,6 +634,11 @@ pub fn decode_oe_message(payload: &[u8]) -> Result<SbeOeMessage> {
             let ord_type = r.read_u8()?;
             let price = r.read_ticks128()?;
             let tif = r.read_u8()?;
+            let exec_inst = if hdr.block_length >= 40 {
+                r.read_u8()?
+            } else {
+                0
+            };
             Ok(SbeOeMessage::NewOrder {
                 cl_ord_id,
                 instrument,
@@ -585,6 +647,7 @@ pub fn decode_oe_message(payload: &[u8]) -> Result<SbeOeMessage> {
                 ord_type,
                 price,
                 tif,
+                exec_inst,
             })
         }
         102 => {
@@ -646,6 +709,18 @@ pub fn decode_oe_message(payload: &[u8]) -> Result<SbeOeMessage> {
         106 => {
             let cl_ord_id = r.read_u64()?;
             Ok(SbeOeMessage::CancelTrigger { cl_ord_id })
+        }
+        107 => {
+            let scope = r.read_u8()?;
+            let instrument = r.read_u32()?;
+            let side = r.read_u8()?;
+            let triggers = r.read_u8()? != 0;
+            Ok(SbeOeMessage::MassCancel {
+                scope,
+                instrument,
+                side,
+                triggers,
+            })
         }
         110 => {
             let session = r.read_u32()?;
@@ -905,6 +980,32 @@ pub fn decode_oe_message(payload: &[u8]) -> Result<SbeOeMessage> {
             let trigger_id = r.read_u64()?;
             Ok(SbeOeMessage::TriggerDeferred { rpt, trigger_id })
         }
+        130 => {
+            let rpt = read_report_header(&mut r)?;
+            let req_ref = r.read_u64()?;
+            let req_session = r.read_u32()?;
+            let scope = r.read_u8()?;
+            let instrument = r.read_u32()?;
+            let side = r.read_u8()?;
+            let triggers = r.read_u8()? != 0;
+            let outcome = r.read_u8()?;
+            let orders = r.read_u32()?;
+            let triggers_cancelled = r.read_u32()?;
+            let reason = r.read_u16()?;
+            Ok(SbeOeMessage::MassCancelReport {
+                rpt,
+                req_ref,
+                req_session,
+                scope,
+                instrument,
+                side,
+                triggers,
+                outcome,
+                orders,
+                triggers_cancelled,
+                reason,
+            })
+        }
         other => Err(Error::SbeCodec(format!(
             "unknown sbe-oe template id: {other}"
         ))),
@@ -1095,8 +1196,11 @@ impl SbeOeClient {
         ord_type: OrderType,
         price: Ticks,
         tif: Tif,
+        exec_inst: ExecInst,
     ) -> Result<()> {
-        let payload = encode_new_order(cl_ord_id, instrument, side, qty, ord_type, price, tif);
+        let payload = encode_new_order(
+            cl_ord_id, instrument, side, qty, ord_type, price, tif, exec_inst,
+        );
         self.send_app(&payload).await
     }
 
@@ -1159,6 +1263,22 @@ impl SbeOeClient {
     /// Returns [`Error::Io`], [`Error::SbeCodec`], or [`Error::Overflow`].
     pub async fn cancel_trigger(&mut self, cl_ord_id: u64) -> Result<()> {
         let payload = encode_cancel_trigger(cl_ord_id);
+        self.send_app(&payload).await
+    }
+
+    /// Sends a `MassCancel (107)` message wrapped in SOFH (schema v4).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Io`], [`Error::SbeCodec`], or [`Error::Overflow`].
+    pub async fn mass_cancel(
+        &mut self,
+        scope: MassCancelScope,
+        instrument: u32,
+        side: MassCancelSide,
+        triggers: bool,
+    ) -> Result<()> {
+        let payload = encode_mass_cancel(scope, instrument, side, triggers);
         self.send_app(&payload).await
     }
 
@@ -1305,8 +1425,15 @@ mod tests {
             OrderType::Limit,
             Ticks(50_000),
             Tif::Gtc,
+            ExecInst {
+                post_only: true,
+                reduce_only: true,
+            },
         );
-        assert_eq!(no.len(), 8 + 39);
+        assert_eq!(no.len(), 8 + 40);
+        let no_hdr = SbeHeader::read_from(&no).unwrap();
+        assert_eq!(no_hdr.version, 4);
+        assert_eq!(no_hdr.block_length, 40);
         assert_eq!(
             decode_oe_message(&no).unwrap(),
             SbeOeMessage::NewOrder {
@@ -1317,6 +1444,7 @@ mod tests {
                 ord_type: 0,
                 price: Ticks(50_000),
                 tif: 0,
+                exec_inst: 0x03,
             }
         );
 
@@ -1390,6 +1518,135 @@ mod tests {
             decode_oe_message(&ct).unwrap(),
             SbeOeMessage::CancelTrigger { cl_ord_id: 2001 }
         );
+
+        let mc = encode_mass_cancel(MassCancelScope::Instrument, 7, MassCancelSide::Buy, true);
+        assert_eq!(mc.len(), 8 + 7);
+        let mc_hdr = SbeHeader::read_from(&mc).unwrap();
+        assert_eq!(mc_hdr.template_id, 107);
+        assert_eq!(mc_hdr.block_length, 7);
+        assert_eq!(mc_hdr.version, 4);
+        assert_eq!(
+            decode_oe_message(&mc).unwrap(),
+            SbeOeMessage::MassCancel {
+                scope: 1,
+                instrument: 7,
+                side: 0,
+                triggers: true,
+            }
+        );
+    }
+
+    #[test]
+    fn sbe_oe_decodes_v3_new_order_and_v4_mass_cancel_report_and_reduce_only_cancel() {
+        // Legacy v3 NewOrder (blockLength == 39) decodes with exec_inst == 0.
+        let mut v3 = SbeWriter::with_header(SbeHeader {
+            block_length: 39,
+            template_id: 101,
+            schema_id: SCHEMA_ID_APP,
+            version: 3,
+        });
+        v3.write_u64(55);
+        v3.write_u32(2);
+        v3.write_u8(1);
+        v3.write_u64(4);
+        v3.write_u8(0);
+        v3.write_ticks128(Ticks(12_345));
+        v3.write_u8(0);
+        let v3_bytes = v3.into_bytes();
+        assert_eq!(v3_bytes.len(), 8 + 39);
+        assert_eq!(
+            decode_oe_message(&v3_bytes).unwrap(),
+            SbeOeMessage::NewOrder {
+                cl_ord_id: 55,
+                instrument: 2,
+                side: 1,
+                qty: Lots(4),
+                ord_type: 0,
+                price: Ticks(12_345),
+                tif: 0,
+                exec_inst: 0,
+            }
+        );
+
+        // Template 130: MassCancelReport (blockLength = 63)
+        let mut mcw = SbeWriter::with_header(app_header(63, 130));
+        mcw.write_u64(15); // acctSeq@0
+        mcw.write_u64(30); // seq@8
+        mcw.write_u32(2); // index@16
+        mcw.write_u64(12_345); // t@20
+        mcw.write_u32(5); // session@28
+        mcw.write_u8(0); // replayed@32
+        mcw.write_u64(88); // reqRef@33
+        mcw.write_u32(5); // reqSession@41
+        mcw.write_u8(1); // scope@45 (Instrument)
+        mcw.write_u32(7); // instrument@46
+        mcw.write_u8(2); // side@50 (Both)
+        mcw.write_u8(1); // triggers@51 (true)
+        mcw.write_u8(0); // outcome@52 (Applied)
+        mcw.write_u32(4); // orders@53
+        mcw.write_u32(2); // triggersCancelled@57
+        mcw.write_u16(0); // reason@61
+        let mc_bytes = mcw.into_bytes();
+        assert_eq!(mc_bytes.len(), 8 + 63);
+        match decode_oe_message(&mc_bytes).unwrap() {
+            SbeOeMessage::MassCancelReport {
+                rpt,
+                req_ref,
+                req_session,
+                scope,
+                instrument,
+                side,
+                triggers,
+                outcome,
+                orders,
+                triggers_cancelled,
+                reason,
+            } => {
+                assert_eq!(rpt.acct_seq, 15);
+                assert_eq!(req_ref, 88);
+                assert_eq!(req_session, 5);
+                assert_eq!(scope, 1);
+                assert_eq!(instrument, 7);
+                assert_eq!(side, 2);
+                assert!(triggers);
+                assert_eq!(outcome, 0);
+                assert_eq!(orders, 4);
+                assert_eq!(triggers_cancelled, 2);
+                assert_eq!(reason, 0);
+            }
+            other => panic!("expected MassCancelReport, got {other:?}"),
+        }
+
+        // Template 114: OrderDone with cancelReason == 10 (ReduceOnly)
+        let mut odw = SbeWriter::with_header(app_header(89, 114));
+        odw.write_u64(16);
+        odw.write_u64(31);
+        odw.write_u32(0);
+        odw.write_u64(12_346);
+        odw.write_u32(5);
+        odw.write_u8(0);
+        odw.write_u64(501);
+        odw.write_u64(1001);
+        odw.write_u32(7);
+        odw.write_u8(1);
+        odw.write_u64(0);
+        odw.write_quanta128(CashQuanta(0));
+        odw.write_u64(0);
+        odw.write_u8(3); // Cancelled
+        odw.write_u8(1); // terminal
+        odw.write_u8(10); // cancelReason = ReduceOnly
+        let od_bytes = odw.into_bytes();
+        assert_eq!(od_bytes.len(), 8 + 89);
+        match decode_oe_message(&od_bytes).unwrap() {
+            SbeOeMessage::OrderDone { cancel_reason, .. } => {
+                assert_eq!(cancel_reason, 10);
+                assert_eq!(
+                    crate::types::CancelReason::from_sbe(cancel_reason),
+                    Some(crate::types::CancelReason::ReduceOnly)
+                );
+            }
+            other => panic!("expected OrderDone, got {other:?}"),
+        }
     }
 
     #[test]

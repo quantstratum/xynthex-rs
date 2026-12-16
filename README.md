@@ -19,17 +19,17 @@ Official pure-Rust client library (`#![forbid(unsafe_code)]`) for the [Xynthex](
 ## Key Features
 
 - **Complete Coverage of All Five Xynthex TLS Gateways**:
-  - **REST API (`RestClient`)**: Public discovery (`/auth/config`, `/api/v1/status`, `/api/v1/openapi.json`) and authenticated queries for runs, instruments, L2 books, trades, candles, index history, marks, funding, reference prices, open triggers, and account equity.
-  - **WebSocket (`WsClient`)**: Full-duplex JSON streaming (`/ws`) for real-time L2 book snapshots and deltas, trades, reference data, account snapshots, order lifecycle, conditional triggers, and `acctSeq` execution report replay.
-  - **FIX 4.4 (`FixClient`)**: Pure-Rust SOH-delimited FIX 4.4 encoder/decoder and async TLS session client (`ACC<account_id>` to `XYNTHEX`) supporting `Logon` with `CancelOnDisconnect (20001)`, `SecurityListRequest`, `NewOrderSingle`, `OrderCancelReplaceRequest`, `OrderCancelRequest`, `AccountReportRequest (U1)`, heartbeats, and `Logout`.
-  - **SBE Market Data (`SbeMdClient`)**: Length-prefixed (`u32` LE) SBE 1.0 (`schemaId = 22617`, `version = 3`, templates `1..=24`) binary feed client over TLS for ultra-low-latency L2 books, trades, marks, funding, and reference snapshots.
-  - **SBE Order Entry / FIXP (`SbeOeClient`)**: SOFH (`0xEB50`) + FIXP (`schemaId = 2748`, `version = 0`) + SBE 1.0 (`schemaId = 22617`, `version = 3`, templates `100..=129`) binary order-entry client with automated `Negotiate -> Establish` handshake, order/trigger management, sequence heartbeats, and graceful `Terminate`.
+  - **REST API (`RestClient`)**: Public discovery (`/auth/config`, `/api/v1/status`, `/api/v1/openapi.json`), authenticated market data and account queries (runs, instruments, L2 books, trades, candles, index history, marks, funding, reference prices, open triggers, fills, equity), and full REST order entry, mass cancel, trigger management, and session lifecycle (`/api/v1/orders`, `/api/v1/client-orders/{clOrdId}`, `/api/v1/triggers`, `/api/v1/fills`, `/api/v1/session`).
+  - **WebSocket (`WsClient`)**: Full-duplex JSON streaming (`/ws`) for real-time L2 book snapshots and deltas, trades, reference data, account snapshots, order lifecycle (including `postOnly`, `reduceOnly`, and `massCancel`), conditional triggers, and `acctSeq` execution report replay.
+  - **FIX 4.4 (`FixClient`)**: Pure-Rust SOH-delimited FIX 4.4 encoder/decoder and async TLS session client (`ACC<account_id>` to `XYNTHEX`) supporting `Logon` with `CancelOnDisconnect (20001)`, `SecurityListRequest`, `NewOrderSingle` (with `ExecInst (18)` post-only/reduce-only and `OcoGroup (20021)`), `OrderCancelReplaceRequest`, `OrderCancelRequest`, `OrderMassCancelRequest (q)` / `OrderMassCancelReport (r)`, `AccountReportRequest (U1)`, heartbeats, and `Logout`.
+  - **SBE Market Data (`SbeMdClient`)**: Length-prefixed (`u32` LE) SBE 1.0 (`schemaId = 22617`, `version = 4`, templates `1..=24`) binary feed client over TLS for ultra-low-latency L2 books, trades, marks, funding, and reference snapshots.
+  - **SBE Order Entry / FIXP (`SbeOeClient`)**: SOFH (`0xEB50`) + FIXP (`schemaId = 2748`, `version = 0`) + SBE 1.0 (`schemaId = 22617`, `version = 4`, templates `100..=130`) binary order-entry client with automated `Negotiate -> Establish` handshake, `NewOrder (101)` `execInst` flags, `MassCancel (107)` / `MassCancelReport (130)`, trigger management, sequence heartbeats, and graceful `Terminate`.
 - **Memory-Safe & Pure Rust (`#![forbid(unsafe_code)]`)**:
   - Zero `unsafe` blocks anywhere in the crate; TLS is handled in pure Rust via `rustls` (`aws-lc-rs` + `webpki-roots`), `tokio-rustls`, `tokio-tungstenite`, and `reqwest`.
 - **Zero `f64` Exact Fixed-Point Numeric Model**:
   - All monetary and book quantities are represented as exact integer types (`Ticks(u128)`, `Lots(u64)`, `SignedLots(i64)`, `CashQuanta(i128)`, and `Dec128 { lo, hi, scale }`) with lossless JSON string-integer serialization and exact little-endian SBE composites.
-- **Unified S1 Reason Codes (`ReasonCode`, `0..=31`)**:
-  - Shared `#[repr(u16)]` `ReasonCode` enum with canonical string and numeric mappings consistent across REST, WebSocket, FIX 4.4, SBE-MD, and SBE-OE.
+- **Unified S1 Reason Codes (`ReasonCode`, `0..=33`)**:
+  - Shared `#[repr(u16)]` `ReasonCode` enum (including `PostOnlyWouldCross` and `ReduceOnlyWouldIncrease`) and `CancelReason` (`0..=10`, including `ReduceOnly`) with canonical string and numeric mappings consistent across REST, WebSocket, FIX 4.4, SBE-MD, and SBE-OE.
 - **Strict No-Panic Library Discipline**:
   - Enforced via Cargo lints: `missing_docs = "deny"`, `unwrap_used = "deny"`, `expect_used = "deny"`, `indexing_slicing = "deny"`, `panic = "deny"`, `todo = "deny"`, `unimplemented = "deny"`, `dbg_macro = "deny"`, `print_stdout = "deny"`, and `print_stderr = "deny"`. All failures surface through the typed `#[non_exhaustive]` `Error` enum.
 
@@ -53,16 +53,16 @@ flowchart LR
 
 | Module | Role | Unsafe Policy |
 |---|---|---|
-| `xynthex_rs` (`src/lib.rs`) | Crate root, re-exports (`Error`, `Result`, `Ticks`, `Lots`, `SignedLots`, `CashQuanta`, `Dec128`, `ReasonCode`, `ClientConfig`) | `#![forbid(unsafe_code)]` |
-| `xynthex_rs::types` (`src/types.rs`) | Exact fixed-point units, unified S1 `ReasonCode` (`0..=31`), protocol enums, serde string-integer helpers, and TLS connector | `#![forbid(unsafe_code)]` |
+| `xynthex_rs` (`src/lib.rs`) | Crate root, re-exports (`Error`, `Result`, `Ticks`, `Lots`, `SignedLots`, `CashQuanta`, `Dec128`, `ReasonCode`, `CancelReason`, `ExecInst`, `MassCancelScope`, `MassCancelSide`, `MassCancelOutcome`, `ClientConfig`) | `#![forbid(unsafe_code)]` |
+| `xynthex_rs::types` (`src/types.rs`) | Exact fixed-point units, unified S1 `ReasonCode` (`0..=33`), `CancelReason`, `ExecInst`, mass-cancel enums, serde string-integer helpers, and TLS connector | `#![forbid(unsafe_code)]` |
 | `xynthex_rs::error` (`src/error.rs`) | Typed `#[non_exhaustive]` `Error` enum (`thiserror`) and `Result<T>` alias | `#![forbid(unsafe_code)]` |
-| `xynthex_rs::rest` (`src/rest.rs`) | Async `RestClient` and typed response models for `/auth/config` and `/api/v1/*` | `#![forbid(unsafe_code)]` |
-| `xynthex_rs::ws` (`src/ws.rs`) | Async `WsClient`, `WsScope`, `ClientMessage`, `ServerMessage`, and `PlaceTriggerParams` | `#![forbid(unsafe_code)]` |
+| `xynthex_rs::rest` (`src/rest.rs`) | Async `RestClient` and typed request/response models for `/auth/config` and `/api/v1/*` (market data, orders, mass cancel, triggers, fills, session) | `#![forbid(unsafe_code)]` |
+| `xynthex_rs::ws` (`src/ws.rs`) | Async `WsClient`, `WsScope`, `NewOrderRequest`, `ClientMessage`, `ServerMessage`, and `PlaceTriggerParams` | `#![forbid(unsafe_code)]` |
 | `xynthex_rs::fix` (`src/fix.rs`) | Async `FixClient`, `FixMessage`, `FixMsgType`, SOH framing, `BodyLength` and `CheckSum` validation | `#![forbid(unsafe_code)]` |
-| `xynthex_rs::sbe::codec` (`src/sbe/codec.rs`) | 6-byte BE SOFH (`0xEB50`), 4-byte LE MD framing, 8-byte SBE header, and bounds-checked readers/writers | `#![forbid(unsafe_code)]` |
+| `xynthex_rs::sbe::codec` (`src/sbe/codec.rs`) | 6-byte BE SOFH (`0xEB50`), 4-byte LE MD framing, 8-byte SBE header (`SCHEMA_VERSION_APP = 4`), and bounds-checked readers/writers | `#![forbid(unsafe_code)]` |
 | `xynthex_rs::sbe::fixp` (`src/sbe/fixp.rs`) | All 17 FIXP session templates (`schemaId = 2748`, `version = 0`) and `FlowType` | `#![forbid(unsafe_code)]` |
-| `xynthex_rs::sbe::md` (`src/sbe/md.rs`) | SBE Market Data templates (`1..=24`, `schemaId = 22617` v3) and async `SbeMdClient` | `#![forbid(unsafe_code)]` |
-| `xynthex_rs::sbe::oe` (`src/sbe/oe.rs`) | SBE Order Entry templates (`100..=129`, `schemaId = 22617` v3), `SbePlaceTrigger`, and async `SbeOeClient` | `#![forbid(unsafe_code)]` |
+| `xynthex_rs::sbe::md` (`src/sbe/md.rs`) | SBE Market Data templates (`1..=24`, `schemaId = 22617` v4) and async `SbeMdClient` | `#![forbid(unsafe_code)]` |
+| `xynthex_rs::sbe::oe` (`src/sbe/oe.rs`) | SBE Order Entry templates (`100..=130`, `schemaId = 22617` v4), `SbePlaceTrigger`, and async `SbeOeClient` | `#![forbid(unsafe_code)]` |
 
 ## Live Public Instance & Endpoints
 
@@ -74,8 +74,8 @@ A public Xynthex venue is hosted at **[https://xynthex.quantstratum.com](https:/
 | **REST API** | `https://xynthex.quantstratum.com/api/v1/*` | HTTPS (rustls), JSON | `Authorization: Bearer <token>` | Standard HTTP |
 | **WebSocket** | `wss://xynthex.quantstratum.com/ws` | WSS (rustls), UTF-8 JSON | `token` in `hello` frame (within 5s) | WS message |
 | **FIX 4.4 Order Entry** | `xynthex.quantstratum.com:9878` | FIX 4.4 SOH over TLS | `SenderCompID=ACC<id>`, `Username(553)`, `Password(554)` | FIX frame |
-| **SBE Order Entry (FIXP)** | `xynthex.quantstratum.com:9879` | 6B BE SOFH (`0xEB50`) + FIXP (`2748` v0) + SBE (`22617` v3) over TLS | Embedded `Credentials (100)` in `Negotiate` & `Establish` | `4,096` bytes (`SOFH_MAX_FRAME`) |
-| **SBE Market Data** | `xynthex.quantstratum.com:9880` | 4B LE length prefix + SBE (`22617` v3) over TLS | `token` in `MdLogon (1)` | `65,536` bytes (`MD_MAX_FRAME`) |
+| **SBE Order Entry (FIXP)** | `xynthex.quantstratum.com:9879` | 6B BE SOFH (`0xEB50`) + FIXP (`2748` v0) + SBE (`22617` v4) over TLS | Embedded `Credentials (100)` in `Negotiate` & `Establish` | `4,096` bytes (`SOFH_MAX_FRAME`) |
+| **SBE Market Data** | `xynthex.quantstratum.com:9880` | 4B LE length prefix + SBE (`22617` v4) over TLS | `token` in `MdLogon (1)` | `65,536` bytes (`MD_MAX_FRAME`) |
 
 ## Exact Units & Wire Numeric Model
 
@@ -103,7 +103,7 @@ Or add `xynthex-rs` directly to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-xynthex-rs = "0.1"
+xynthex-rs = "0.2"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
@@ -112,23 +112,32 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ### 1. REST API (`RestClient`)
 
 ```rust,no_run
-use xynthex_rs::rest::{CandleQuery, RestClient};
-use xynthex_rs::types::DEFAULT_REST_ORIGIN;
+use xynthex_rs::rest::{CandleQuery, NewOrderBody, ReplaceBody, RestClient};
+use xynthex_rs::types::{DEFAULT_REST_ORIGIN, Lots, OrderType, Side, Ticks, Tif};
 
 #[tokio::main]
 async fn main() -> xynthex_rs::Result<()> {
     let client = RestClient::new(DEFAULT_REST_ORIGIN, Some("your-api-token"))?;
     let auth_cfg = client.auth_config().await?;
     let status = client.status().await?;
-    let run = client.run().await?;
     let instruments = client.instruments(Some("active")).await?;
     let book = client.book(1).await?;
-    let trades = client.trades(1, Some(20)).await?;
     let candles = client
         .candles("XYZ-USDC", &CandleQuery { tf: Some("1m".to_owned()), limit: Some(100), ..CandleQuery::default() })
         .await?;
-    let equity = client.equity().await?;
-    let _ = (auth_cfg, status, run, instruments, book, trades, candles, equity);
+
+    // Order entry, mass cancel, fills, and REST session management
+    let placed = client.place_order(&NewOrderBody {
+        cl_ord_id: 1001, instrument: 1, side: Side::Buy, qty: Lots(10),
+        ord_type: OrderType::Limit, price: Some(Ticks(10_000)), tif: Some(Tif::Gtc),
+        post_only: true, reduce_only: false,
+    }).await?;
+    let _replaced = client.replace_order_by_client_id(1001, &ReplaceBody { price: Ticks(10_050), qty: Lots(12) }).await?;
+    let _open = client.orders().await?;
+    let _mc = client.mass_cancel_orders(Some(1), Some(Side::Buy), Some(true)).await?;
+    let _fills = client.fills(None, Some(50)).await?;
+    let _session = client.session().await?;
+    let _ = (auth_cfg, status, instruments, book, candles, placed);
     Ok(())
 }
 ```
@@ -140,7 +149,7 @@ use xynthex_rs::types::{
     CodMode, DEFAULT_WS_URL, Lots, OrderLookupBy, OrderType, Side, Ticks, Tif, TriggerOp,
     TriggerSource,
 };
-use xynthex_rs::ws::{PlaceTriggerParams, ServerMessage, WsClient, WsScope};
+use xynthex_rs::ws::{NewOrderRequest, PlaceTriggerParams, ServerMessage, WsClient, WsScope};
 
 #[tokio::main]
 async fn main() -> xynthex_rs::Result<()> {
@@ -150,15 +159,20 @@ async fn main() -> xynthex_rs::Result<()> {
     ws.open_session(3, CodMode::On).await?;
     ws.report_replay_request(10, 0).await?;
 
-    ws.new_order(11, 1001, 1, Side::Buy, Lots(10), OrderType::Limit, Ticks(10_000), Tif::Gtc).await?;
+    ws.new_order(NewOrderRequest {
+        req_id: 11, cl_ord_id: 1001, instrument: 1, side: Side::Buy, qty: Lots(10),
+        ord_type: OrderType::Limit, price: Ticks(10_000), tif: Tif::Gtc,
+        post_only: true, reduce_only: false,
+    }).await?;
     ws.replace_order(12, OrderLookupBy::ClOrdId, 0, 1001, Ticks(10_050), Lots(15)).await?;
     ws.cancel_order(13, OrderLookupBy::ClOrdId, 0, 1001).await?;
+    ws.mass_cancel(14, Some(1), None, true).await?;
     ws.place_trigger(PlaceTriggerParams {
-        req_id: 14, cl_ord_id: 2001, instrument: 1, side: Side::Sell, qty: Lots(10),
+        req_id: 15, cl_ord_id: 2001, instrument: 1, side: Side::Sell, qty: Lots(10),
         source: TriggerSource::Mark, op: TriggerOp::AtOrBelow, level: Ticks(9_500),
         ord_type: OrderType::Market, price: Ticks(0), tif: None, reduce_only: true, oco: 0,
     }).await?;
-    ws.cancel_trigger(15, 2001).await?;
+    ws.cancel_trigger(16, 2001).await?;
 
     if let ServerMessage::OrderAccepted(payload) = ws.next_message().await? {
         let _ = payload;
@@ -173,7 +187,9 @@ async fn main() -> xynthex_rs::Result<()> {
 
 ```rust,no_run
 use xynthex_rs::fix::{FixClient, FixMsgType};
-use xynthex_rs::types::{DEFAULT_FIX_PORT, DEFAULT_HOST, FixOrdType, Lots, Side, Tif};
+use xynthex_rs::types::{
+    DEFAULT_FIX_PORT, DEFAULT_HOST, ExecInst, FixOrdType, Lots, MassCancelScope, Side, Tif,
+};
 
 #[tokio::main]
 async fn main() -> xynthex_rs::Result<()> {
@@ -185,10 +201,11 @@ async fn main() -> xynthex_rs::Result<()> {
     fix.security_list_request("sec-req-1", Some(1)).await?;
     fix.new_order_single(
         1001, Some("XYZ-USDC"), Some(1), Side::Buy, Lots(10), FixOrdType::Limit,
-        Some("100.00"), None, Some(Tif::Gtc), false, None,
+        Some("100.00"), None, Some(Tif::Gtc), ExecInst::POST_ONLY, None, None,
     ).await?;
     fix.replace_order(1002, 1001, None, Some("XYZ-USDC"), Some(1), Side::Buy, Lots(12), "100.50").await?;
     fix.cancel_order(1003, 1002, None, Some("XYZ-USDC"), Some(1), Side::Buy, Some(Lots(12))).await?;
+    fix.mass_cancel_request(1004, MassCancelScope::Instrument, Some("XYZ-USDC"), Some(1), None).await?;
 
     let _exec_report = fix.next_message().await?;
     fix.logout(Some("normal shutdown")).await?;
@@ -224,8 +241,8 @@ async fn main() -> xynthex_rs::Result<()> {
 ```rust,no_run
 use xynthex_rs::sbe::oe::{SbeOeClient, SbeOeInbound, SbePlaceTrigger};
 use xynthex_rs::types::{
-    CodMode, DEFAULT_HOST, DEFAULT_SBE_OE_PORT, Lots, OrderLookupBy, OrderType, Side, Ticks, Tif,
-    TriggerOp, TriggerSource,
+    CodMode, DEFAULT_HOST, DEFAULT_SBE_OE_PORT, ExecInst, Lots, MassCancelScope, MassCancelSide,
+    OrderLookupBy, OrderType, Side, Ticks, Tif, TriggerOp, TriggerSource,
 };
 
 #[tokio::main]
@@ -235,9 +252,13 @@ async fn main() -> xynthex_rs::Result<()> {
         DEFAULT_HOST, DEFAULT_SBE_OE_PORT, 42, "your-api-token", CodMode::On, 1_000,
     ).await?;
 
-    oe.new_order(1001, 1, Side::Buy, Lots(10), OrderType::Limit, Ticks(10_000), Tif::Gtc).await?;
+    oe.new_order(
+        1001, 1, Side::Buy, Lots(10), OrderType::Limit, Ticks(10_000), Tif::Gtc,
+        ExecInst::POST_ONLY,
+    ).await?;
     oe.replace_order(OrderLookupBy::ClOrdId, 0, 1001, Ticks(10_050), Lots(15)).await?;
     oe.cancel_order(OrderLookupBy::ClOrdId, 0, 1001).await?;
+    oe.mass_cancel(MassCancelScope::Instrument, 1, MassCancelSide::Both, true).await?;
     oe.place_trigger(SbePlaceTrigger {
         cl_ord_id: 2001, instrument: 1, side: Side::Sell, qty: Lots(10),
         source: TriggerSource::Mark, op: TriggerOp::AtOrBelow, level: Ticks(9_500),
@@ -261,17 +282,17 @@ async fn main() -> xynthex_rs::Result<()> {
 xynthex-rs/
 ├── src/
 │   ├── lib.rs            # Crate root (#![forbid(unsafe_code)], #![deny(missing_docs)])
-│   ├── types.rs          # Exact fixed-point units, ReasonCode (0..=31), shared enums & TLS config
+│   ├── types.rs          # Exact fixed-point units, ReasonCode (0..=33), shared enums & TLS config
 │   ├── error.rs          # Typed #[non_exhaustive] Error enum (thiserror)
 │   ├── rest.rs           # Async REST client (/api/v1/* and /auth/config)
 │   ├── ws.rs             # Async WebSocket client and typed JSON frames
 │   ├── fix.rs            # Async FIX 4.4 TLS client and SOH encoder/decoder
 │   └── sbe/
 │       ├── mod.rs        # SBE module root
-│       ├── codec.rs      # SOFH (0xEB50), 4B LE framing, 8B SBE header, composites
+│       ├── codec.rs      # SOFH (0xEB50), 4B LE framing, 8B SBE header (v4), composites
 │       ├── fixp.rs       # FIXP session templates (schema 2748 v0)
 │       ├── md.rs         # SBE Market Data templates (1..=24) and async SbeMdClient
-│       └── oe.rs         # SBE Order Entry templates (100..=129) and async SbeOeClient
+│       └── oe.rs         # SBE Order Entry templates (100..=130) and async SbeOeClient
 ├── rules/
 │   └── global_rules.md   # Engineering, safety, and exact-arithmetic rules
 ├── Cargo.toml

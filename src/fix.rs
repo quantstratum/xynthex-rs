@@ -12,7 +12,9 @@ use tokio::net::TcpStream;
 use tokio_rustls::client::TlsStream;
 
 use crate::error::{Error, Result};
-use crate::types::{FixOrdType, Lots, Side, Tif, TriggerSource, connect_tls};
+use crate::types::{
+    ExecInst, FixOrdType, Lots, MassCancelScope, Side, Tif, TriggerSource, connect_tls,
+};
 
 /// FIX 4.4 BeginString value (`8=FIX.4.4`).
 pub const FIX_BEGIN_STRING: &str = "FIX.4.4";
@@ -45,6 +47,8 @@ pub enum FixMsgType {
     ExecutionReport,
     /// `9`: OrderCancelReject.
     OrderCancelReject,
+    /// `r`: OrderMassCancelReport.
+    OrderMassCancelReport,
     /// `j`: BusinessMessageReject.
     BusinessMessageReject,
     /// `y`: SecurityList.
@@ -73,6 +77,7 @@ impl FixMsgType {
             "A" => Self::Logon,
             "8" => Self::ExecutionReport,
             "9" => Self::OrderCancelReject,
+            "r" => Self::OrderMassCancelReport,
             "j" => Self::BusinessMessageReject,
             "y" => Self::SecurityList,
             "f" => Self::SecurityStatus,
@@ -496,6 +501,8 @@ impl FixClient {
     /// Sends a FIX 4.4 `NewOrderSingle (D)` message.
     ///
     /// `price` and `stop_px` are exact decimal USDC strings (multiples of `tick`).
+    /// `exec_inst` encodes `ExecInst (18)` (`"6"` post-only, `"E"` reduce-only, `"6 E"` both).
+    /// `oco_group` encodes `OcoGroup (20021)` on conditional trigger orders when `Some(g)` (`g != 0`).
     ///
     /// # Errors
     ///
@@ -513,48 +520,57 @@ impl FixClient {
         price: Option<&str>,
         stop_px: Option<&str>,
         tif: Option<Tif>,
-        reduce_only: bool,
+        exec_inst: ExecInst,
         trigger_source: Option<TriggerSource>,
+        oco_group: Option<u64>,
     ) -> Result<()> {
-        if cl_ord_id == 0 {
-            return Err(Error::InvalidConfig("ClOrdID (11) must be >= 1".to_owned()));
-        }
-        if symbol.is_none() && security_id.is_none() {
-            return Err(Error::InvalidConfig(
-                "either symbol (55) or security_id (48) is required".to_owned(),
-            ));
-        }
-
-        let mut body = Vec::with_capacity(14);
-        body.push((11, cl_ord_id.to_string()));
-        body.push((1, self.account_id.to_string()));
-        if let Some(sym) = symbol {
-            body.push((55, sym.to_owned()));
-        }
-        if let Some(sec_id) = security_id {
-            body.push((48, sec_id.to_string()));
-            body.push((22, "8".to_owned()));
-        }
-        body.push((54, side.to_fix().to_owned()));
-        body.push((60, utc_timestamp_now()));
-        body.push((38, qty.as_u64().to_string()));
-        body.push((40, ord_type.to_fix().to_owned()));
-        if let Some(px) = price {
-            body.push((44, px.to_owned()));
-        }
-        if let Some(spx) = stop_px {
-            body.push((99, spx.to_owned()));
-        }
-        if let Some(t) = tif {
-            body.push((59, t.to_fix().to_owned()));
-        }
-        if reduce_only {
-            body.push((18, "E".to_owned()));
-        }
-        if let Some(src) = trigger_source {
-            body.push((20019, src.to_fix().to_owned()));
-        }
+        let body = build_new_order_single_body(
+            self.account_id,
+            cl_ord_id,
+            symbol,
+            security_id,
+            side,
+            qty,
+            ord_type,
+            price,
+            stop_px,
+            tif,
+            exec_inst,
+            trigger_source,
+            oco_group,
+            &utc_timestamp_now(),
+        )?;
         self.send_raw("D", &body).await
+    }
+
+    /// Sends a FIX 4.4 `OrderMassCancelRequest (q)` message.
+    ///
+    /// When `scope` is [`MassCancelScope::Instrument`] (`530=1`), either `symbol` (`55`)
+    /// or `security_id` (`48` + `22=8`) must be provided. When `scope` is
+    /// [`MassCancelScope::All`] (`530=7`), all open orders and triggers for the session
+    /// (optionally narrowed by `side`) are cancelled.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Io`] or [`Error::InvalidConfig`] if `cl_ord_id == 0` or if
+    /// `scope == MassCancelScope::Instrument` without `symbol` or `security_id`.
+    pub async fn mass_cancel_request(
+        &mut self,
+        cl_ord_id: u64,
+        scope: MassCancelScope,
+        symbol: Option<&str>,
+        security_id: Option<u32>,
+        side: Option<Side>,
+    ) -> Result<()> {
+        let body = build_mass_cancel_request_body(
+            cl_ord_id,
+            scope,
+            symbol,
+            security_id,
+            side,
+            &utc_timestamp_now(),
+        )?;
+        self.send_raw("q", &body).await
     }
 
     /// Sends a FIX 4.4 `OrderCancelRequest (F)` message.
@@ -713,6 +729,104 @@ impl FixClient {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn build_new_order_single_body(
+    account_id: u32,
+    cl_ord_id: u64,
+    symbol: Option<&str>,
+    security_id: Option<u32>,
+    side: Side,
+    qty: Lots,
+    ord_type: FixOrdType,
+    price: Option<&str>,
+    stop_px: Option<&str>,
+    tif: Option<Tif>,
+    exec_inst: ExecInst,
+    trigger_source: Option<TriggerSource>,
+    oco_group: Option<u64>,
+    transact_time: &str,
+) -> Result<Vec<(u32, String)>> {
+    if cl_ord_id == 0 {
+        return Err(Error::InvalidConfig("ClOrdID (11) must be >= 1".to_owned()));
+    }
+    if symbol.is_none() && security_id.is_none() {
+        return Err(Error::InvalidConfig(
+            "either symbol (55) or security_id (48) is required".to_owned(),
+        ));
+    }
+
+    let mut body = Vec::with_capacity(16);
+    body.push((11, cl_ord_id.to_string()));
+    body.push((1, account_id.to_string()));
+    if let Some(sym) = symbol {
+        body.push((55, sym.to_owned()));
+    }
+    if let Some(sec_id) = security_id {
+        body.push((48, sec_id.to_string()));
+        body.push((22, "8".to_owned()));
+    }
+    body.push((54, side.to_fix().to_owned()));
+    body.push((60, transact_time.to_owned()));
+    body.push((38, qty.as_u64().to_string()));
+    body.push((40, ord_type.to_fix().to_owned()));
+    if let Some(px) = price {
+        body.push((44, px.to_owned()));
+    }
+    if let Some(spx) = stop_px {
+        body.push((99, spx.to_owned()));
+    }
+    if let Some(t) = tif {
+        body.push((59, t.to_fix().to_owned()));
+    }
+    if let Some(inst) = exec_inst.to_fix() {
+        body.push((18, inst.to_owned()));
+    }
+    if let Some(src) = trigger_source {
+        body.push((20019, src.to_fix().to_owned()));
+    }
+    if let Some(oco) = oco_group
+        && oco != 0
+    {
+        body.push((20021, oco.to_string()));
+    }
+    Ok(body)
+}
+
+fn build_mass_cancel_request_body(
+    cl_ord_id: u64,
+    scope: MassCancelScope,
+    symbol: Option<&str>,
+    security_id: Option<u32>,
+    side: Option<Side>,
+    transact_time: &str,
+) -> Result<Vec<(u32, String)>> {
+    if cl_ord_id == 0 {
+        return Err(Error::InvalidConfig("ClOrdID (11) must be >= 1".to_owned()));
+    }
+    if scope == MassCancelScope::Instrument && symbol.is_none() && security_id.is_none() {
+        return Err(Error::InvalidConfig(
+            "symbol (55) or security_id (48) is required when MassCancelRequestType (530) is 1"
+                .to_owned(),
+        ));
+    }
+
+    let mut body = Vec::with_capacity(7);
+    body.push((11, cl_ord_id.to_string()));
+    body.push((530, scope.to_fix().to_owned()));
+    if let Some(sym) = symbol {
+        body.push((55, sym.to_owned()));
+    }
+    if let Some(sec_id) = security_id {
+        body.push((48, sec_id.to_string()));
+        body.push((22, "8".to_owned()));
+    }
+    if let Some(s) = side {
+        body.push((54, s.to_fix().to_owned()));
+    }
+    body.push((60, transact_time.to_owned()));
+    Ok(body)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -794,6 +908,141 @@ mod tests {
         assert_eq!(m2.msg_type, FixMsgType::AccountReportStatus);
         assert_eq!(m2.get(20003), Some("req1"));
         assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn fix_new_order_single_encodes_exec_inst_and_oco_group() {
+        let body = build_new_order_single_body(
+            42,
+            1001,
+            Some("XYZ-PERP"),
+            Some(1),
+            Side::Buy,
+            Lots(10),
+            FixOrdType::Limit,
+            Some("100.50"),
+            None,
+            Some(Tif::Gtc),
+            ExecInst {
+                post_only: true,
+                reduce_only: true,
+            },
+            None,
+            Some(77),
+            "20261215-06:00:00.000",
+        )
+        .unwrap();
+        let raw = encode_message(
+            "D",
+            2,
+            "ACC42",
+            FIX_TARGET_COMP_ID,
+            "20261215-06:00:00.000",
+            &body,
+        );
+        let msg = decode_message(&raw).unwrap();
+        assert_eq!(msg.get(18), Some("6 E"));
+        assert_eq!(msg.get(20021), Some("77"));
+
+        let post_only_body = build_new_order_single_body(
+            42,
+            1002,
+            Some("XYZ-PERP"),
+            None,
+            Side::Sell,
+            Lots(5),
+            FixOrdType::Limit,
+            Some("101.00"),
+            None,
+            Some(Tif::Gtc),
+            ExecInst::POST_ONLY,
+            None,
+            Some(0),
+            "20261215-06:00:00.000",
+        )
+        .unwrap();
+        let post_only_raw = encode_message(
+            "D",
+            3,
+            "ACC42",
+            FIX_TARGET_COMP_ID,
+            "20261215-06:00:00.000",
+            &post_only_body,
+        );
+        let post_only_msg = decode_message(&post_only_raw).unwrap();
+        assert_eq!(post_only_msg.get(18), Some("6"));
+        assert_eq!(post_only_msg.get(20021), None);
+    }
+
+    #[test]
+    fn fix_mass_cancel_request_and_report_round_trip() {
+        let q_body = build_mass_cancel_request_body(
+            500,
+            MassCancelScope::Instrument,
+            Some("XYZ-PERP"),
+            Some(1),
+            Some(Side::Buy),
+            "20261215-06:00:00.000",
+        )
+        .unwrap();
+        let q_raw = encode_message(
+            "q",
+            4,
+            "ACC42",
+            FIX_TARGET_COMP_ID,
+            "20261215-06:00:00.000",
+            &q_body,
+        );
+        let q_msg = decode_message(&q_raw).unwrap();
+        assert_eq!(q_msg.msg_type, FixMsgType::Other("q".to_owned()));
+        assert_eq!(q_msg.get(11), Some("500"));
+        assert_eq!(q_msg.get(530), Some("1"));
+        assert_eq!(q_msg.get(55), Some("XYZ-PERP"));
+        assert_eq!(q_msg.get(48), Some("1"));
+        assert_eq!(q_msg.get(22), Some("8"));
+        assert_eq!(q_msg.get(54), Some("1"));
+
+        let q_all = build_mass_cancel_request_body(
+            501,
+            MassCancelScope::All,
+            None,
+            None,
+            None,
+            "20261215-06:00:00.000",
+        )
+        .unwrap();
+        assert!(q_all.iter().any(|(t, v)| *t == 530 && v == "7"));
+
+        let missing_inst = build_mass_cancel_request_body(
+            502,
+            MassCancelScope::Instrument,
+            None,
+            None,
+            None,
+            "20261215-06:00:00.000",
+        );
+        assert!(matches!(missing_inst, Err(Error::InvalidConfig(_))));
+
+        let r_raw = encode_message(
+            "r",
+            10,
+            FIX_TARGET_COMP_ID,
+            "ACC42",
+            "20261215-06:00:00.001",
+            &[
+                (11, "500".to_owned()),
+                (37, "NONE".to_owned()),
+                (530, "1".to_owned()),
+                (531, "1".to_owned()),
+                (533, "3".to_owned()),
+                (20002, "44".to_owned()),
+            ],
+        );
+        let r_msg = decode_message(&r_raw).unwrap();
+        assert_eq!(r_msg.msg_type, FixMsgType::OrderMassCancelReport);
+        assert_eq!(r_msg.get(37), Some("NONE"));
+        assert_eq!(r_msg.get(531), Some("1"));
+        assert_eq!(r_msg.get(533), Some("3"));
     }
 
     #[test]

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 
-//! SBE Market Data templates (`schemaId = 22617`, `version = 3`, templates
+//! SBE Market Data templates (`schemaId = 22617`, `version = 4`, templates
 //! `1..=24`) and async [`SbeMdClient`] over TLS (`xynthex.quantstratum.com:9880`).
 
 use std::fmt;

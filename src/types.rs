@@ -249,9 +249,10 @@ impl fmt::Display for Dec128 {
     }
 }
 
-/// Unified Xynthex S1 reason codes (`0..=31`).
+/// Unified Xynthex S1 reason codes (`0..=33`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[repr(u16)]
+#[non_exhaustive]
 pub enum ReasonCode {
     /// `0`: Unknown instrument identifier.
     UnknownInstrument = 0,
@@ -317,6 +318,10 @@ pub enum ReasonCode {
     NotExternal = 30,
     /// `31`: Reduce-only constraint violated.
     ReduceOnly = 31,
+    /// `32`: Post-only limit order would cross the book immediately.
+    PostOnlyWouldCross = 32,
+    /// `33`: Reduce-only order would increase position size.
+    ReduceOnlyWouldIncrease = 33,
 }
 
 impl ReasonCode {
@@ -356,8 +361,17 @@ impl ReasonCode {
             29 => Some(Self::UnknownAccount),
             30 => Some(Self::NotExternal),
             31 => Some(Self::ReduceOnly),
+            32 => Some(Self::PostOnlyWouldCross),
+            33 => Some(Self::ReduceOnlyWouldIncrease),
             _ => None,
         }
+    }
+
+    /// Converts a wire `u16` S1 code into a [`ReasonCode`].
+    #[must_use]
+    #[inline]
+    pub const fn from_u16(code: u16) -> Option<Self> {
+        Self::from_code(code)
     }
 
     /// Returns the numeric wire value of this reason code.
@@ -403,6 +417,8 @@ impl ReasonCode {
             Self::UnknownAccount => "UnknownAccount",
             Self::NotExternal => "NotExternal",
             Self::ReduceOnly => "ReduceOnly",
+            Self::PostOnlyWouldCross => "PostOnlyWouldCross",
+            Self::ReduceOnlyWouldIncrease => "ReduceOnlyWouldIncrease",
         }
     }
 }
@@ -410,6 +426,295 @@ impl ReasonCode {
 impl fmt::Display for ReasonCode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
+    }
+}
+
+/// Terminal order cancellation reason (`0..=10` in SBE `OrderDone (114)`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[repr(u8)]
+#[non_exhaustive]
+pub enum CancelReason {
+    /// `0`: Cancelled by owner request.
+    Requested = 0,
+    /// `1`: Unfilled remainder of an IOC or collared market order.
+    IocRemainder = 1,
+    /// `2`: Engine aborted the sweep after partial fills.
+    EngineAbort = 2,
+    /// `3`: Book refused residual quantity after partial fills.
+    ResidualRefused = 3,
+    /// `4`: Cancelled by self-trade prevention.
+    SelfTradePrevention = 4,
+    /// `5`: Cancelled by a mass cancel request or venue halt/expiry.
+    MassCancel = 5,
+    /// `6`: Cancelled during account liquidation.
+    Liquidation = 6,
+    /// `7`: Cancelled before an auto-deleveraging close.
+    AutoDeleverage = 7,
+    /// `8`: Cancelled when a replace could not re-add the order.
+    ReplaceRejected = 8,
+    /// `9`: Cancelled on session close (cancel-on-disconnect).
+    SessionClose = 9,
+    /// `10`: Resting reduce-only order no longer covered by the position.
+    ReduceOnly = 10,
+}
+
+impl CancelReason {
+    /// Decodes a [`CancelReason`] from its SBE `OrderDone (114)` `u8` wire code.
+    #[must_use]
+    pub const fn from_sbe(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::Requested),
+            1 => Some(Self::IocRemainder),
+            2 => Some(Self::EngineAbort),
+            3 => Some(Self::ResidualRefused),
+            4 => Some(Self::SelfTradePrevention),
+            5 => Some(Self::MassCancel),
+            6 => Some(Self::Liquidation),
+            7 => Some(Self::AutoDeleverage),
+            8 => Some(Self::ReplaceRejected),
+            9 => Some(Self::SessionClose),
+            10 => Some(Self::ReduceOnly),
+            _ => None,
+        }
+    }
+
+    /// Encodes this [`CancelReason`] to its SBE `u8` wire code.
+    #[must_use]
+    #[inline]
+    pub const fn to_sbe(self) -> u8 {
+        self as u8
+    }
+
+    /// Returns the WebSocket camelCase wire string.
+    #[must_use]
+    pub const fn as_ws_str(self) -> &'static str {
+        match self {
+            Self::Requested => "requested",
+            Self::IocRemainder => "iocRemainder",
+            Self::EngineAbort => "engineAbort",
+            Self::ResidualRefused => "residualRefused",
+            Self::SelfTradePrevention => "selfTradePrevention",
+            Self::MassCancel => "massCancel",
+            Self::Liquidation => "liquidation",
+            Self::AutoDeleverage => "autoDeleverage",
+            Self::ReplaceRejected => "replaceRejected",
+            Self::SessionClose => "sessionClose",
+            Self::ReduceOnly => "reduceOnly",
+        }
+    }
+
+    /// Returns the FIX 4.4 `Text (58)` PascalCase wire string.
+    #[must_use]
+    pub const fn as_fix_str(self) -> &'static str {
+        match self {
+            Self::Requested => "Requested",
+            Self::IocRemainder => "IocRemainder",
+            Self::EngineAbort => "EngineAbort",
+            Self::ResidualRefused => "ResidualRefused",
+            Self::SelfTradePrevention => "SelfTradePrevention",
+            Self::MassCancel => "MassCancel",
+            Self::Liquidation => "Liquidation",
+            Self::AutoDeleverage => "AutoDeleverage",
+            Self::ReplaceRejected => "ReplaceRejected",
+            Self::SessionClose => "SessionClose",
+            Self::ReduceOnly => "ReduceOnly",
+        }
+    }
+}
+
+impl fmt::Display for CancelReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_fix_str())
+    }
+}
+
+/// Execution instruction flags for new orders (`postOnly` and `reduceOnly`).
+///
+/// Maps to SBE `NewOrder (101)` `execInst: u8` (`0x01` post-only, `0x02` reduce-only)
+/// and FIX 4.4 `ExecInst (18)` (`"6"`, `"E"`, or `"6 E"`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct ExecInst {
+    /// Post-only constraint: reject with `PostOnlyWouldCross` if the order would trade immediately.
+    pub post_only: bool,
+    /// Reduce-only constraint: reject with `ReduceOnlyWouldIncrease` if the order would increase position.
+    pub reduce_only: bool,
+}
+
+impl ExecInst {
+    /// SBE bit flag for post-only (`0x01`).
+    pub const BIT_POST_ONLY: u8 = 0x01;
+    /// SBE bit flag for reduce-only (`0x02`).
+    pub const BIT_REDUCE_ONLY: u8 = 0x02;
+    /// Empty execution instructions (neither flag set).
+    pub const NONE: Self = Self {
+        post_only: false,
+        reduce_only: false,
+    };
+    /// Post-only execution instruction.
+    pub const POST_ONLY: Self = Self {
+        post_only: true,
+        reduce_only: false,
+    };
+    /// Reduce-only execution instruction.
+    pub const REDUCE_ONLY: Self = Self {
+        post_only: false,
+        reduce_only: true,
+    };
+
+    /// Decodes [`ExecInst`] from the SBE `execInst` bitfield.
+    #[must_use]
+    #[inline]
+    pub const fn from_sbe(bits: u8) -> Self {
+        Self {
+            post_only: (bits & Self::BIT_POST_ONLY) != 0,
+            reduce_only: (bits & Self::BIT_REDUCE_ONLY) != 0,
+        }
+    }
+
+    /// Encodes [`ExecInst`] to the SBE `execInst` bitfield (`0x01` | `0x02`).
+    #[must_use]
+    #[inline]
+    pub const fn to_sbe(self) -> u8 {
+        let mut bits = 0u8;
+        if self.post_only {
+            bits |= Self::BIT_POST_ONLY;
+        }
+        if self.reduce_only {
+            bits |= Self::BIT_REDUCE_ONLY;
+        }
+        bits
+    }
+
+    /// Encodes [`ExecInst`] to its FIX 4.4 `ExecInst (18)` wire string, if any flag is set.
+    #[must_use]
+    #[inline]
+    pub const fn to_fix(self) -> Option<&'static str> {
+        match (self.post_only, self.reduce_only) {
+            (false, false) => None,
+            (true, false) => Some("6"),
+            (false, true) => Some("E"),
+            (true, true) => Some("6 E"),
+        }
+    }
+
+    /// Returns `true` when neither flag is set.
+    #[must_use]
+    #[inline]
+    pub const fn is_empty(self) -> bool {
+        !self.post_only && !self.reduce_only
+    }
+}
+
+/// Scope of a mass cancel request (`All` or single `Instrument`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[repr(u8)]
+pub enum MassCancelScope {
+    /// Cancel across all instruments (`0` in SBE, `"7"` in FIX `MassCancelRequestType (530)`).
+    All = 0,
+    /// Cancel on a single instrument (`1` in SBE, `"1"` in FIX `MassCancelRequestType (530)`).
+    Instrument = 1,
+}
+
+impl MassCancelScope {
+    /// Decodes a [`MassCancelScope`] from its SBE `u8` wire value.
+    #[must_use]
+    pub const fn from_sbe(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::All),
+            1 => Some(Self::Instrument),
+            _ => None,
+        }
+    }
+
+    /// Encodes this [`MassCancelScope`] to its SBE `u8` wire value.
+    #[must_use]
+    #[inline]
+    pub const fn to_sbe(self) -> u8 {
+        self as u8
+    }
+
+    /// Encodes this [`MassCancelScope`] to its FIX 4.4 `MassCancelRequestType (530)` string.
+    #[must_use]
+    #[inline]
+    pub const fn to_fix(self) -> &'static str {
+        match self {
+            Self::All => "7",
+            Self::Instrument => "1",
+        }
+    }
+}
+
+/// Side filter for SBE `MassCancel (107)` and `MassCancelReport (130)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum MassCancelSide {
+    /// Cancel buy orders only (`0`).
+    Buy = 0,
+    /// Cancel sell orders only (`1`).
+    Sell = 1,
+    /// Cancel both buy and sell orders (`2`).
+    Both = 2,
+}
+
+impl MassCancelSide {
+    /// Decodes a [`MassCancelSide`] from its SBE `u8` wire value.
+    #[must_use]
+    pub const fn from_sbe(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::Buy),
+            1 => Some(Self::Sell),
+            2 => Some(Self::Both),
+            _ => None,
+        }
+    }
+
+    /// Encodes this [`MassCancelSide`] to its SBE `u8` wire value.
+    #[must_use]
+    #[inline]
+    pub const fn to_sbe(self) -> u8 {
+        self as u8
+    }
+
+    /// Converts an optional [`Side`] filter into a [`MassCancelSide`].
+    #[must_use]
+    #[inline]
+    pub const fn from_opt_side(side: Option<Side>) -> Self {
+        match side {
+            Some(Side::Buy) => Self::Buy,
+            Some(Side::Sell) => Self::Sell,
+            None => Self::Both,
+        }
+    }
+}
+
+/// Outcome code carried in SBE `MassCancelReport (130)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum MassCancelOutcome {
+    /// Mass cancel was applied (`0`).
+    Applied = 0,
+    /// Mass cancel was rejected (`1`).
+    Rejected = 1,
+}
+
+impl MassCancelOutcome {
+    /// Decodes a [`MassCancelOutcome`] from its SBE `u8` wire value.
+    #[must_use]
+    pub const fn from_sbe(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::Applied),
+            1 => Some(Self::Rejected),
+            _ => None,
+        }
+    }
+
+    /// Encodes this [`MassCancelOutcome`] to its SBE `u8` wire value.
+    #[must_use]
+    #[inline]
+    pub const fn to_sbe(self) -> u8 {
+        self as u8
     }
 }
 
@@ -451,6 +756,16 @@ impl Side {
         match self {
             Self::Buy => "1",
             Self::Sell => "2",
+        }
+    }
+
+    /// Returns the REST and WebSocket camelCase wire string (`"buy"` or `"sell"`).
+    #[must_use]
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Buy => "buy",
+            Self::Sell => "sell",
         }
     }
 }
@@ -982,14 +1297,102 @@ mod tests {
     use super::*;
 
     #[test]
-    fn reason_codes_cover_zero_through_thirty_one() {
-        for code in 0..=31u16 {
+    fn reason_codes_cover_zero_through_thirty_three() {
+        for code in 0..=33u16 {
             let reason = ReasonCode::from_code(code).expect("valid S1 code");
+            assert_eq!(ReasonCode::from_u16(code), Some(reason));
             assert_eq!(reason.as_u16(), code);
             assert!(!reason.as_str().is_empty());
         }
-        assert_eq!(ReasonCode::from_code(32), None);
+        assert_eq!(
+            ReasonCode::from_u16(32),
+            Some(ReasonCode::PostOnlyWouldCross)
+        );
+        assert_eq!(
+            ReasonCode::PostOnlyWouldCross.as_str(),
+            "PostOnlyWouldCross"
+        );
+        assert_eq!(
+            ReasonCode::from_u16(33),
+            Some(ReasonCode::ReduceOnlyWouldIncrease)
+        );
+        assert_eq!(
+            ReasonCode::ReduceOnlyWouldIncrease.as_str(),
+            "ReduceOnlyWouldIncrease"
+        );
+        assert_eq!(ReasonCode::from_code(34), None);
         assert_eq!(ReasonCode::from_code(u16::MAX), None);
+    }
+
+    #[test]
+    fn cancel_reason_and_v1_1_4_flags_round_trip() {
+        for code in 0..=10u8 {
+            let reason = CancelReason::from_sbe(code).expect("valid cancel reason");
+            assert_eq!(reason.to_sbe(), code);
+            assert!(!reason.as_ws_str().is_empty());
+            assert!(!reason.as_fix_str().is_empty());
+        }
+        assert_eq!(CancelReason::from_sbe(10), Some(CancelReason::ReduceOnly));
+        assert_eq!(CancelReason::ReduceOnly.as_ws_str(), "reduceOnly");
+        assert_eq!(CancelReason::ReduceOnly.as_fix_str(), "ReduceOnly");
+        assert_eq!(
+            serde_json::to_string(&CancelReason::ReduceOnly).unwrap(),
+            "\"reduceOnly\""
+        );
+        assert_eq!(
+            serde_json::from_str::<CancelReason>("\"reduceOnly\"").unwrap(),
+            CancelReason::ReduceOnly
+        );
+        assert_eq!(CancelReason::from_sbe(11), None);
+
+        assert_eq!(ExecInst::NONE.to_sbe(), 0x00);
+        assert_eq!(ExecInst::NONE.to_fix(), None);
+        assert!(ExecInst::NONE.is_empty());
+
+        assert_eq!(ExecInst::POST_ONLY.to_sbe(), 0x01);
+        assert_eq!(ExecInst::POST_ONLY.to_fix(), Some("6"));
+        assert_eq!(ExecInst::from_sbe(0x01), ExecInst::POST_ONLY);
+
+        assert_eq!(ExecInst::REDUCE_ONLY.to_sbe(), 0x02);
+        assert_eq!(ExecInst::REDUCE_ONLY.to_fix(), Some("E"));
+        assert_eq!(ExecInst::from_sbe(0x02), ExecInst::REDUCE_ONLY);
+
+        let both = ExecInst {
+            post_only: true,
+            reduce_only: true,
+        };
+        assert_eq!(both.to_sbe(), 0x03);
+        assert_eq!(both.to_fix(), Some("6 E"));
+        assert_eq!(ExecInst::from_sbe(0x03), both);
+
+        assert_eq!(MassCancelScope::from_sbe(0), Some(MassCancelScope::All));
+        assert_eq!(MassCancelScope::All.to_fix(), "7");
+        assert_eq!(
+            MassCancelScope::from_sbe(1),
+            Some(MassCancelScope::Instrument)
+        );
+        assert_eq!(MassCancelScope::Instrument.to_fix(), "1");
+        assert_eq!(MassCancelScope::from_sbe(2), None);
+
+        assert_eq!(MassCancelSide::from_sbe(0), Some(MassCancelSide::Buy));
+        assert_eq!(MassCancelSide::from_sbe(1), Some(MassCancelSide::Sell));
+        assert_eq!(MassCancelSide::from_sbe(2), Some(MassCancelSide::Both));
+        assert_eq!(MassCancelSide::from_opt_side(None), MassCancelSide::Both);
+        assert_eq!(
+            MassCancelSide::from_opt_side(Some(Side::Buy)),
+            MassCancelSide::Buy
+        );
+        assert_eq!(MassCancelSide::from_sbe(3), None);
+
+        assert_eq!(
+            MassCancelOutcome::from_sbe(0),
+            Some(MassCancelOutcome::Applied)
+        );
+        assert_eq!(
+            MassCancelOutcome::from_sbe(1),
+            Some(MassCancelOutcome::Rejected)
+        );
+        assert_eq!(MassCancelOutcome::from_sbe(2), None);
     }
 
     #[test]

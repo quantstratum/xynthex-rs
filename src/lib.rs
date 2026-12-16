@@ -22,4 +22,7 @@ pub mod types;
 pub mod ws;
 
 pub use error::{Error, Result};
-pub use types::{CashQuanta, ClientConfig, Dec128, Lots, ReasonCode, SignedLots, Ticks};
+pub use types::{
+    CancelReason, CashQuanta, ClientConfig, Dec128, ExecInst, Lots, MassCancelOutcome,
+    MassCancelScope, MassCancelSide, ReasonCode, SignedLots, Ticks,
+};
