@@ -169,6 +169,46 @@ pub struct RunAnswer {
     pub release_t: u64,
 }
 
+/// Run summary row returned by `GET /api/v1/runs`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunRow {
+    /// Run identifier.
+    pub run_id: String,
+    /// Run lifecycle status (`"running"`, `"ended"`, or `"interrupted"`).
+    pub status: String,
+    /// Wall-clock start timestamp in nanoseconds.
+    #[serde(
+        serialize_with = "str_num::serialize_u64",
+        deserialize_with = "str_num::deserialize_u64"
+    )]
+    pub start_wall: u64,
+    /// Wall-clock end timestamp in nanoseconds (`None` while running).
+    #[serde(default, with = "str_num::opt_u64_serde")]
+    pub end_wall: Option<u64>,
+    /// Logical simulation start timestamp in nanoseconds.
+    #[serde(
+        serialize_with = "str_num::serialize_u64",
+        deserialize_with = "str_num::deserialize_u64"
+    )]
+    pub start_t: u64,
+    /// Logical simulation end timestamp in nanoseconds (`None` while running).
+    #[serde(default, with = "str_num::opt_u64_serde")]
+    pub end_t: Option<u64>,
+}
+
+/// Paginated response from `GET /api/v1/runs`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RunsAnswer {
+    /// Run summary rows, newest first.
+    #[serde(default)]
+    pub runs: Vec<RunRow>,
+    /// Cursor (`before` query parameter) for the next older page, if any.
+    #[serde(default, with = "str_num::opt_u64_serde")]
+    pub next: Option<u64>,
+}
+
 /// Instrument definition returned by REST and WebSocket.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -271,6 +311,9 @@ pub struct InstrumentsAnswer {
         deserialize_with = "str_num::deserialize_u64"
     )]
     pub release_t: u64,
+    /// Run identifier that owns these definitions (returned by Xynthex `1.2.7+`).
+    #[serde(default, rename = "runId", skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
 }
 
 /// Response from `GET /api/v1/instruments/{id}`.
@@ -762,8 +805,12 @@ pub struct NewOrderBody {
         deserialize_with = "str_num::deserialize_u64"
     )]
     pub cl_ord_id: u64,
-    /// Numeric instrument ID.
-    pub instrument: u32,
+    /// Numeric instrument ID (optional when `symbol` is provided).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instrument: Option<u32>,
+    /// Instrument symbol (for example `"XYZ-PERP"` or `"XYZ-USDC"`; optional when `instrument` is provided).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub symbol: Option<String>,
     /// Order side (`buy` or `sell`).
     pub side: Side,
     /// Order quantity in lots.
@@ -858,6 +905,9 @@ pub struct FillsAnswer {
     /// Oldest retained position when `from` requested an evicted sequence.
     #[serde(default, with = "str_num::opt_u64_serde")]
     pub oldest: Option<u64>,
+    /// Run identifier that owns the returned fills (returned by Xynthex `1.2.12+`).
+    #[serde(default, rename = "runId", skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
 }
 
 /// Response from `GET /api/v1/session` and `DELETE /api/v1/session`.
@@ -956,6 +1006,13 @@ pub struct SettledRow {
     pub price: String,
     /// Cash flow in cash quanta (negative when paid).
     pub cash: CashQuanta,
+    /// Instrument symbol when settled at a run change (`None` for normal expiry settlement).
+    #[serde(
+        default,
+        rename = "atRunStart",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub at_run_start: Option<String>,
 }
 
 /// Black-76 option Greeks as exact decimal strings.
@@ -1042,6 +1099,20 @@ pub struct PositionView {
     pub greeks: Option<PositionGreeks>,
 }
 
+/// Previous run realised PnL, fees, and funding totals returned by `GET /api/v1/account`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountPreviousRun {
+    /// Identifier of the previous run.
+    pub run_id: String,
+    /// Cumulative realised PnL in cash quanta from the previous run.
+    pub realised: CashQuanta,
+    /// Cumulative fees in cash quanta from the previous run (negative for net rebates).
+    pub fees: CashQuanta,
+    /// Cumulative funding received in cash quanta from the previous run (negative when paid).
+    pub funding: CashQuanta,
+}
+
 /// Response from `GET /api/v1/account`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1069,6 +1140,13 @@ pub struct AccountAnswer {
     /// Expiry settlement records, oldest first.
     #[serde(default)]
     pub settled: Vec<SettledRow>,
+    /// Previous run accounting totals (`None` when unavailable).
+    #[serde(
+        default,
+        rename = "previousRun",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub previous_run: Option<AccountPreviousRun>,
 }
 
 /// Query parameters for `GET /api/v1/positions`.
@@ -1255,6 +1333,23 @@ impl RestClient {
     /// Returns [`Error::Http`], [`Error::Api`], or [`Error::Json`].
     pub async fn run(&self) -> Result<RunAnswer> {
         self.get_json("/api/v1/run", &[]).await
+    }
+
+    /// Fetches `GET /api/v1/runs` with optional `before` cursor and `limit` (`1..=100`)
+    /// query parameters (authenticated).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Http`], [`Error::Api`], or [`Error::Json`].
+    pub async fn runs(&self, before: Option<u64>, limit: Option<u32>) -> Result<RunsAnswer> {
+        let mut params = Vec::new();
+        if let Some(cursor) = before {
+            params.push(("before", cursor.to_string()));
+        }
+        if let Some(lim) = limit {
+            params.push(("limit", lim.to_string()));
+        }
+        self.get_json("/api/v1/runs", &params).await
     }
 
     /// Fetches `GET /api/v1/instruments` with optional `status` filter (`"active"` or `"all"`).
@@ -1544,17 +1639,18 @@ impl RestClient {
             .await
     }
 
-    /// Fetches `GET /api/v1/fills` with optional `from`, `limit`, and `adl` query parameters
-    /// (authenticated).
+    /// Fetches `GET /api/v1/fills` with optional `from`, `limit`, `adl`, and `run_id`
+    /// query parameters (authenticated).
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Http`], [`Error::Api`], or [`Error::Json`].
+    /// Returns [`Error::Http`], [`Error::Api`] (for example `404 UnknownRun`), or [`Error::Json`].
     pub async fn fills(
         &self,
         from: Option<u64>,
         limit: Option<u32>,
         adl: Option<bool>,
+        run_id: Option<&str>,
     ) -> Result<FillsAnswer> {
         let mut params = Vec::new();
         if let Some(f) = from {
@@ -1565,6 +1661,9 @@ impl RestClient {
         }
         if let Some(include_adl) = adl {
             params.push(("adl", include_adl.to_string()));
+        }
+        if let Some(rid) = run_id {
+            params.push(("runId", rid.to_owned()));
         }
         self.get_json("/api/v1/fills", &params).await
     }
@@ -1810,7 +1909,8 @@ mod tests {
         let ans = client
             .place_order(&NewOrderBody {
                 cl_ord_id: 1001,
-                instrument: 1,
+                instrument: Some(1),
+                symbol: None,
                 side: Side::Buy,
                 qty: Lots(10),
                 ord_type: OrderType::Limit,
@@ -1827,6 +1927,8 @@ mod tests {
         assert_eq!(ans.leaves, Some(Lots(10)));
         let req = handle.await.unwrap();
         assert!(req.starts_with("POST /api/v1/orders HTTP/1.1"));
+        assert!(req.contains("\"instrument\":1"));
+        assert!(!req.contains("\"symbol\""));
         assert!(req.contains("\"postOnly\":true"));
         assert!(!req.contains("reduceOnly"));
 
@@ -1837,7 +1939,8 @@ mod tests {
         let ans = client
             .place_order(&NewOrderBody {
                 cl_ord_id: 1002,
-                instrument: 1,
+                instrument: Some(1),
+                symbol: None,
                 side: Side::Sell,
                 qty: Lots(5),
                 ord_type: OrderType::Market,
@@ -1858,7 +1961,8 @@ mod tests {
         let err = client
             .place_order(&NewOrderBody {
                 cl_ord_id: 1003,
-                instrument: 1,
+                instrument: Some(1),
+                symbol: None,
                 side: Side::Buy,
                 qty: Lots(5),
                 ord_type: OrderType::Limit,
@@ -2029,7 +2133,7 @@ mod tests {
         let fills_resp = r#"{"fills":[{"tradeId":"1"}],"through":"10","latest":"12","oldest":"1"}"#;
         let (base, handle) = spawn_mock_http("200 OK", fills_resp).await;
         let client = RestClient::new(base, Some("tok")).unwrap();
-        let fills = client.fills(Some(1), Some(50), None).await.unwrap();
+        let fills = client.fills(Some(1), Some(50), None, None).await.unwrap();
         assert_eq!(fills.through, 10);
         assert_eq!(fills.latest, 12);
         assert_eq!(fills.oldest, Some(1));
@@ -2274,7 +2378,10 @@ mod tests {
         let fills_resp = r#"{"fills":[],"through":"10","latest":"10"}"#;
         let (base, handle) = spawn_mock_http("200 OK", fills_resp).await;
         let client = RestClient::new(base, Some("tok")).unwrap();
-        let _ = client.fills(None, Some(25), Some(true)).await.unwrap();
+        let _ = client
+            .fills(None, Some(25), Some(true), None)
+            .await
+            .unwrap();
         assert!(
             handle
                 .await
@@ -2300,5 +2407,151 @@ mod tests {
                 ref reason
             } if reason == "Unsupported (param: limit, detail: 1 to 1000)"
         ));
+    }
+
+    #[tokio::test]
+    async fn rest_v1_2_12_runs_symbol_orders_fills_run_id_and_account_previous_run() {
+        // GET /api/v1/runs with before and limit query parameters
+        let runs_resp = r#"{
+            "runs": [
+                {
+                    "runId": "run-2026-04-02",
+                    "status": "running",
+                    "startWall": "1775100000000000000",
+                    "endWall": null,
+                    "startT": "0",
+                    "endT": null
+                },
+                {
+                    "runId": "run-2026-04-01",
+                    "status": "ended",
+                    "startWall": "1775000000000000000",
+                    "endWall": "1775086400000000000",
+                    "startT": "0",
+                    "endT": "86400000000000"
+                }
+            ],
+            "next": "1775000000000000000"
+        }"#;
+        let (base, handle) = spawn_mock_http("200 OK", runs_resp).await;
+        let client = RestClient::new(base, Some("tok")).unwrap();
+        let runs = client
+            .runs(Some(1_775_200_000_000_000_000), Some(20))
+            .await
+            .unwrap();
+        assert_eq!(runs.runs.len(), 2);
+        assert_eq!(runs.runs[0].run_id, "run-2026-04-02");
+        assert_eq!(runs.runs[0].status, "running");
+        assert_eq!(runs.runs[0].start_wall, 1_775_100_000_000_000_000);
+        assert_eq!(runs.runs[0].end_wall, None);
+        assert_eq!(runs.runs[0].start_t, 0);
+        assert_eq!(runs.runs[0].end_t, None);
+        assert_eq!(runs.runs[1].run_id, "run-2026-04-01");
+        assert_eq!(runs.runs[1].status, "ended");
+        assert_eq!(runs.runs[1].end_wall, Some(1_775_086_400_000_000_000));
+        assert_eq!(runs.runs[1].end_t, Some(86_400_000_000_000));
+        assert_eq!(runs.next, Some(1_775_000_000_000_000_000));
+        assert!(
+            handle
+                .await
+                .unwrap()
+                .starts_with("GET /api/v1/runs?before=1775200000000000000&limit=20 HTTP/1.1")
+        );
+
+        // POST /api/v1/orders by symbol (instrument omitted)
+        let place_resp = r#"{"outcome":"accepted","orderId":"601","clOrdId":"3001","status":"new","cumQty":"0","leaves":"4","reports":[]}"#;
+        let (base, handle) = spawn_mock_http("200 OK", place_resp).await;
+        let client = RestClient::new(base, Some("tok")).unwrap();
+        let ans = client
+            .place_order(&NewOrderBody {
+                cl_ord_id: 3001,
+                instrument: None,
+                symbol: Some("XYZ-PERP".to_owned()),
+                side: Side::Buy,
+                qty: Lots(4),
+                ord_type: OrderType::Limit,
+                price: Some(Ticks(10_500)),
+                tif: Some(Tif::Gtc),
+                post_only: false,
+                reduce_only: false,
+            })
+            .await
+            .unwrap();
+        assert_eq!(ans.outcome, OrderOutcome::Accepted);
+        assert_eq!(ans.order_id, Some(601));
+        let req = handle.await.unwrap();
+        assert!(req.starts_with("POST /api/v1/orders HTTP/1.1"));
+        assert!(req.contains("\"symbol\":\"XYZ-PERP\""));
+        assert!(!req.contains("\"instrument\""));
+
+        // GET /api/v1/instruments with runId
+        let inst_resp = r#"{"defSeq":"5","instruments":[],"feedSeq":"10","releaseT":"1000","runId":"run-2026-04-02"}"#;
+        let (base, _) = spawn_mock_http("200 OK", inst_resp).await;
+        let client = RestClient::new(base, Some("tok")).unwrap();
+        let inst = client.instruments(Some("active")).await.unwrap();
+        assert_eq!(inst.run_id.as_deref(), Some("run-2026-04-02"));
+
+        // GET /api/v1/fills?runId=run-2026-04-01
+        let fills_resp =
+            r#"{"fills":[{"tradeId":"9"}],"through":"9","latest":"9","runId":"run-2026-04-01"}"#;
+        let (base, handle) = spawn_mock_http("200 OK", fills_resp).await;
+        let client = RestClient::new(base, Some("tok")).unwrap();
+        let fills = client
+            .fills(Some(1), Some(25), Some(false), Some("run-2026-04-01"))
+            .await
+            .unwrap();
+        assert_eq!(fills.run_id.as_deref(), Some("run-2026-04-01"));
+        assert!(handle.await.unwrap().starts_with(
+            "GET /api/v1/fills?from=1&limit=25&adl=false&runId=run-2026-04-01 HTTP/1.1"
+        ));
+
+        // GET /api/v1/fills?runId=missing -> 404 UnknownRun
+        let (base, _) = spawn_mock_http("404 Not Found", r#"{"reason":"UnknownRun"}"#).await;
+        let client = RestClient::new(base, Some("tok")).unwrap();
+        let err = client
+            .fills(None, None, None, Some("missing"))
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            Error::Api {
+                status: 404,
+                ref reason
+            } if reason == "UnknownRun"
+        ));
+
+        // GET /api/v1/account with previousRun and settled[].atRunStart
+        let account_resp = r#"{
+            "seq": "130",
+            "t": "9500000",
+            "positionCount": 0,
+            "settled": [
+                {
+                    "seq": "129",
+                    "t": "9400000",
+                    "instrument": 2,
+                    "lots": "10",
+                    "price": "1002.50",
+                    "cash": "250000",
+                    "atRunStart": "XYZ-PERP"
+                }
+            ],
+            "previousRun": {
+                "runId": "run-2026-04-01",
+                "realised": "1500000",
+                "fees": "-12000",
+                "funding": "45000"
+            }
+        }"#;
+        let (base, _) = spawn_mock_http("200 OK", account_resp).await;
+        let client = RestClient::new(base, Some("tok")).unwrap();
+        let acct = client.account().await.unwrap();
+        assert_eq!(acct.settled.len(), 1);
+        assert_eq!(acct.settled[0].at_run_start.as_deref(), Some("XYZ-PERP"));
+        let prev = acct.previous_run.expect("previousRun present");
+        assert_eq!(prev.run_id, "run-2026-04-01");
+        assert_eq!(prev.realised, CashQuanta(1_500_000));
+        assert_eq!(prev.fees, CashQuanta(-12_000));
+        assert_eq!(prev.funding, CashQuanta(45_000));
     }
 }

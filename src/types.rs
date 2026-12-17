@@ -433,7 +433,7 @@ impl fmt::Display for ReasonCode {
     }
 }
 
-/// Terminal order cancellation reason (`0..=10` in SBE `OrderDone (114)`).
+/// Terminal order cancellation reason (`0..=12` in SBE `OrderDone (114)`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[repr(u8)]
@@ -461,6 +461,10 @@ pub enum CancelReason {
     SessionClose = 9,
     /// `10`: Resting reduce-only order no longer covered by the position.
     ReduceOnly = 10,
+    /// `11`: Resting order cancelled when its instrument expired.
+    Expired = 11,
+    /// `12`: Order cancelled by a price-band protection sweep.
+    PriceBand = 12,
 }
 
 impl CancelReason {
@@ -479,6 +483,8 @@ impl CancelReason {
             8 => Some(Self::ReplaceRejected),
             9 => Some(Self::SessionClose),
             10 => Some(Self::ReduceOnly),
+            11 => Some(Self::Expired),
+            12 => Some(Self::PriceBand),
             _ => None,
         }
     }
@@ -505,6 +511,8 @@ impl CancelReason {
             Self::ReplaceRejected => "replaceRejected",
             Self::SessionClose => "sessionClose",
             Self::ReduceOnly => "reduceOnly",
+            Self::Expired => "expired",
+            Self::PriceBand => "priceBand",
         }
     }
 
@@ -523,6 +531,8 @@ impl CancelReason {
             Self::ReplaceRejected => "ReplaceRejected",
             Self::SessionClose => "SessionClose",
             Self::ReduceOnly => "ReduceOnly",
+            Self::Expired => "Expired",
+            Self::PriceBand => "PriceBand",
         }
     }
 }
@@ -1332,7 +1342,7 @@ mod tests {
 
     #[test]
     fn cancel_reason_and_v1_1_4_flags_round_trip() {
-        for code in 0..=10u8 {
+        for code in 0..=12u8 {
             let reason = CancelReason::from_sbe(code).expect("valid cancel reason");
             assert_eq!(reason.to_sbe(), code);
             assert!(!reason.as_ws_str().is_empty());
@@ -1349,7 +1359,29 @@ mod tests {
             serde_json::from_str::<CancelReason>("\"reduceOnly\"").unwrap(),
             CancelReason::ReduceOnly
         );
-        assert_eq!(CancelReason::from_sbe(11), None);
+        assert_eq!(CancelReason::from_sbe(11), Some(CancelReason::Expired));
+        assert_eq!(CancelReason::Expired.as_ws_str(), "expired");
+        assert_eq!(CancelReason::Expired.as_fix_str(), "Expired");
+        assert_eq!(
+            serde_json::to_string(&CancelReason::Expired).unwrap(),
+            "\"expired\""
+        );
+        assert_eq!(
+            serde_json::from_str::<CancelReason>("\"expired\"").unwrap(),
+            CancelReason::Expired
+        );
+        assert_eq!(CancelReason::from_sbe(12), Some(CancelReason::PriceBand));
+        assert_eq!(CancelReason::PriceBand.as_ws_str(), "priceBand");
+        assert_eq!(CancelReason::PriceBand.as_fix_str(), "PriceBand");
+        assert_eq!(
+            serde_json::to_string(&CancelReason::PriceBand).unwrap(),
+            "\"priceBand\""
+        );
+        assert_eq!(
+            serde_json::from_str::<CancelReason>("\"priceBand\"").unwrap(),
+            CancelReason::PriceBand
+        );
+        assert_eq!(CancelReason::from_sbe(13), None);
 
         assert_eq!(ExecInst::NONE.to_sbe(), 0x00);
         assert_eq!(ExecInst::NONE.to_fix(), None);
