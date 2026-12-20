@@ -82,6 +82,9 @@ pub enum ClientMessage {
         id: u32,
         /// Cancel-on-disconnect policy.
         cod: CodMode,
+        /// Replace an existing active order-entry session for this account (omitted when false).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        takeover: bool,
     },
     /// Close the active order-entry session cleanly.
     CloseSession,
@@ -334,6 +337,9 @@ pub enum ServerMessage {
     /// Account report replay completion notice (`replayComplete`).
     ReplayComplete(Value),
     /// Order session closed notice (`sessionClosed`).
+    ///
+    /// Known `closeReason` values include `"takenOver"` when another connection
+    /// opens an order-entry session with `takeover: true`.
     SessionClosed(Value),
     /// Conditional trigger accepted (`triggerAccepted`).
     TriggerAccepted(Value),
@@ -536,11 +542,34 @@ impl WsClient {
 
     /// Opens an order-entry session with the given cancel-on-disconnect mode.
     ///
+    /// Sends `takeover: false` (omitted on the wire). Use
+    /// [`Self::open_session_with_takeover`] to explicitly replace an existing
+    /// active session for the account.
+    ///
     /// # Errors
     ///
     /// Returns [`Error::Json`] or [`Error::WebSocket`].
     pub async fn open_session(&mut self, id: u32, cod: CodMode) -> Result<()> {
-        self.send_message(&ClientMessage::OpenSession { id, cod })
+        self.open_session_with_takeover(id, cod, false).await
+    }
+
+    /// Opens an order-entry session with the given cancel-on-disconnect mode and
+    /// explicit `takeover` flag.
+    ///
+    /// When `takeover` is `true`, an existing active order-entry session for the
+    /// account is displaced and notified with `sessionClosed` (`"closeReason": "takenOver"`).
+    /// When `takeover` is `false`, the field is omitted from the JSON frame.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Json`] or [`Error::WebSocket`].
+    pub async fn open_session_with_takeover(
+        &mut self,
+        id: u32,
+        cod: CodMode,
+        takeover: bool,
+    ) -> Result<()> {
+        self.send_message(&ClientMessage::OpenSession { id, cod, takeover })
             .await
     }
 
@@ -887,5 +916,39 @@ mod tests {
         assert_eq!(rows[0].position_id, "1");
         assert_eq!(rows[0].im, None);
         assert_eq!(rows[0].greeks, None);
+    }
+
+    #[test]
+    fn open_session_takeover_and_session_closed_taken_over() {
+        let normal = serde_json::to_value(&ClientMessage::OpenSession {
+            id: 3,
+            cod: CodMode::On,
+            takeover: false,
+        })
+        .unwrap();
+        assert_eq!(normal["type"], "openSession");
+        assert_eq!(normal["id"], 3);
+        assert_eq!(normal["cod"], "on");
+        assert!(normal.get("takeover").is_none());
+
+        let takeover_json = serde_json::to_string(&ClientMessage::OpenSession {
+            id: 4,
+            cod: CodMode::Off,
+            takeover: true,
+        })
+        .unwrap();
+        assert!(takeover_json.contains(r#""takeover":true"#));
+        let takeover_val: Value = serde_json::from_str(&takeover_json).unwrap();
+        assert_eq!(takeover_val["type"], "openSession");
+        assert_eq!(takeover_val["id"], 4);
+        assert_eq!(takeover_val["cod"], "off");
+        assert_eq!(takeover_val["takeover"], true);
+
+        let closed_raw = r#"{"type":"sessionClosed","session":5,"closeReason":"takenOver"}"#;
+        let parsed = serde_json::from_str::<ServerMessage>(closed_raw).unwrap();
+        let ServerMessage::SessionClosed(val) = parsed else {
+            panic!("expected ServerMessage::SessionClosed");
+        };
+        assert_eq!(val["closeReason"], "takenOver");
     }
 }

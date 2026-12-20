@@ -3,7 +3,7 @@
 [![License](https://img.shields.io/badge/license-MIT-blue)](./LICENSE)
 [![Crates.io](https://img.shields.io/crates/v/xynthex-rs)](https://crates.io/crates/xynthex-rs)
 [![Release](https://img.shields.io/github/v/release/quantstratum/xynthex-rs)](https://github.com/quantstratum/xynthex-rs/releases)
-[![Xynthex Server](https://img.shields.io/badge/xynthex%20server-v1.2.12-purple)](https://github.com/quantstratum/xynthex/releases/tag/v1.2.12)
+[![Xynthex Server](https://img.shields.io/badge/xynthex%20server-v1.2.20-purple)](https://github.com/quantstratum/xynthex/releases/tag/v1.2.20)
 [![Rust](https://img.shields.io/badge/rust-1.100.1%2B-orange.svg)](./rust-toolchain.toml)
 [![Stars](https://img.shields.io/github/stars/quantstratum/xynthex-rs.svg)](https://github.com/quantstratum/xynthex-rs/stargazers)
 [![Issues](https://img.shields.io/github/issues/quantstratum/xynthex-rs.svg)](https://github.com/quantstratum/xynthex-rs/issues)
@@ -23,6 +23,7 @@ The target Xynthex server version is pinned in [`XYNTHEX_VERSION`](./XYNTHEX_VER
 
 | `xynthex-rs` | Xynthex Server | OpenAPI | SBE Schema | FIX 4.4 |
 |---|---|---|---|---|
+| `0.5.x` | `1.2.20` | `1.2.20` (24 paths) | `22617` v4 / FIXP `2748` v0 | `FIX.4.4` + `q`/`r`/`20021` |
 | `0.4.x` | `1.2.12` | `1.2.12` (24 paths) | `22617` v4 / FIXP `2748` v0 | `FIX.4.4` + `q`/`r`/`20021` |
 | `0.3.x` | `1.2.1` | `1.2.1` (23 paths) | `22617` v4 / FIXP `2748` v0 | `FIX.4.4` + `q`/`r`/`20021` |
 | `0.2.x` | `1.1.4` | `1.1.4` (20 paths) | `22617` v4 / FIXP `2748` v0 | `FIX.4.4` + `q`/`r`/`20021` |
@@ -32,7 +33,7 @@ The target Xynthex server version is pinned in [`XYNTHEX_VERSION`](./XYNTHEX_VER
 
 - **Complete Coverage of All Five Xynthex TLS Gateways**:
   - **REST API (`RestClient`)**: Public discovery (`/auth/config`, `/api/v1/status`, `/api/v1/openapi.json`), authenticated market data and account queries (current run `/api/v1/run`, paginated run history `/api/v1/runs` via `runs()`, instruments with `InstrumentsAnswer.run_id`, L2 books, trades, candles, index history, marks, funding, reference prices, account summary `/api/v1/account` with `AccountAnswer.previous_run` and `SettledRow.at_run_start`, paginated positions and Black-76 Greeks `/api/v1/positions` and `/api/v1/positions/{positionId}`, open triggers, fills with optional `adl` and `runId` filters via `fills(..., run_id)`, equity), and full REST order entry (by `instrument` ID or `NewOrderBody.symbol`), mass cancel, trigger management, and session lifecycle (`/api/v1/orders`, `/api/v1/client-orders/{clOrdId}`, `/api/v1/triggers`, `/api/v1/fills`, `/api/v1/session`).
-  - **WebSocket (`WsClient`)**: Full-duplex JSON streaming (`/ws`) for real-time L2 book snapshots and deltas, trades, reference data, account snapshots, order lifecycle (including `postOnly`, `reduceOnly`, and `massCancel`), conditional triggers, and `acctSeq` execution report replay.
+  - **WebSocket (`WsClient`)**: Full-duplex JSON streaming (`/ws`) for real-time L2 book snapshots and deltas, trades, reference data, account snapshots, order-entry sessions (including `openSession` `takeover` / `sessionClosed` `"takenOver"`), order lifecycle (including `postOnly`, `reduceOnly`, and `massCancel`), conditional triggers, and `acctSeq` execution report replay.
   - **FIX 4.4 (`FixClient`)**: Pure-Rust SOH-delimited FIX 4.4 encoder/decoder and async TLS session client (`ACC<account_id>` to `XYNTHEX`) supporting `Logon` with `CancelOnDisconnect (20001)`, `SecurityListRequest`, `NewOrderSingle` (with `ExecInst (18)` post-only/reduce-only and `OcoGroup (20021)`), `OrderCancelReplaceRequest`, `OrderCancelRequest`, `OrderMassCancelRequest (q)` / `OrderMassCancelReport (r)`, `AccountReportRequest (U1)`, heartbeats, and `Logout`.
   - **SBE Market Data (`SbeMdClient`)**: Length-prefixed (`u32` LE) SBE 1.0 (`schemaId = 22617`, `version = 4`, templates `1..=24`) binary feed client over TLS for ultra-low-latency L2 books, trades, marks, funding, and reference snapshots.
   - **SBE Order Entry / FIXP (`SbeOeClient`)**: SOFH (`0xEB50`) + FIXP (`schemaId = 2748`, `version = 0`) + SBE 1.0 (`schemaId = 22617`, `version = 4`, templates `100..=130`) binary order-entry client with automated `Negotiate -> Establish` handshake, `NewOrder (101)` `execInst` flags, `MassCancel (107)` / `MassCancelReport (130)`, trigger management, sequence heartbeats, and graceful `Terminate`.
@@ -115,7 +116,7 @@ Or add `xynthex-rs` directly to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-xynthex-rs = "0.4"
+xynthex-rs = "0.5"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
