@@ -925,6 +925,18 @@ pub struct SessionAnswer {
     pub closed: Option<bool>,
 }
 
+/// Cumulative realised PnL, fees, and funding from closed positions in the current run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ClosedTotals {
+    /// Cumulative realised PnL in cash quanta from closed positions.
+    pub realised: CashQuanta,
+    /// Cumulative fees in cash quanta from closed positions (negative for net rebates).
+    pub fees: CashQuanta,
+    /// Cumulative funding received in cash quanta from closed positions (negative when paid).
+    pub funding: CashQuanta,
+}
+
 /// Account collateral and margin totals from `GET /api/v1/account`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -957,6 +969,9 @@ pub struct CollateralTotals {
     pub im: CashQuanta,
     /// Maintenance margin requirement in cash quanta.
     pub mm: CashQuanta,
+    /// Cumulative realised PnL, fees, and funding from closed positions in the current run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closed: Option<ClosedTotals>,
 }
 
 /// Account liquidation status record returned by `GET /api/v1/account`.
@@ -2553,5 +2568,59 @@ mod tests {
         assert_eq!(prev.realised, CashQuanta(1_500_000));
         assert_eq!(prev.fees, CashQuanta(-12_000));
         assert_eq!(prev.funding, CashQuanta(45_000));
+    }
+
+    #[test]
+    fn account_answer_collateral_closed_totals_present_and_absent() {
+        let with_closed = r#"{
+            "seq": "140",
+            "t": "9600000",
+            "positionCount": 1,
+            "collateral": {
+                "seq": "140",
+                "t": "9600000",
+                "cash": "100000000",
+                "xyz": "0",
+                "equity": "100500000",
+                "collateral": "100500000",
+                "im": "5000000",
+                "mm": "2500000",
+                "closed": {
+                    "realised": "2500000",
+                    "fees": "-15000",
+                    "funding": "30000"
+                }
+            }
+        }"#;
+        let acct: AccountAnswer = serde_json::from_str(with_closed).unwrap();
+        let coll = acct.collateral.expect("collateral present");
+        let closed = coll.closed.expect("closed totals present");
+        assert_eq!(
+            closed,
+            ClosedTotals {
+                realised: CashQuanta(2_500_000),
+                fees: CashQuanta(-15_000),
+                funding: CashQuanta(30_000),
+            }
+        );
+
+        let without_closed = r#"{
+            "seq": "141",
+            "t": "9700000",
+            "positionCount": 0,
+            "collateral": {
+                "seq": "141",
+                "t": "9700000",
+                "cash": "100000000",
+                "xyz": "0",
+                "equity": "100000000",
+                "collateral": "100000000",
+                "im": "0",
+                "mm": "0"
+            }
+        }"#;
+        let acct: AccountAnswer = serde_json::from_str(without_closed).unwrap();
+        let coll = acct.collateral.expect("collateral present");
+        assert_eq!(coll.closed, None);
     }
 }
