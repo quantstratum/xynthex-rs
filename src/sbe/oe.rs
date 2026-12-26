@@ -17,7 +17,9 @@ use crate::sbe::codec::{
     SBE_HEADER_LEN, SCHEMA_ID_APP, SCHEMA_ID_FIXP, SCHEMA_VERSION_APP, SOFH_ENCODING_SBE_LE,
     SOFH_HEADER_LEN, SOFH_MAX_FRAME, SbeHeader, SbeReader, SbeWriter, encode_sofh,
 };
-use crate::sbe::fixp::{FixpMessage, FlowType};
+use crate::sbe::fixp::{
+    FixpMessage, FlowType, establishment_reject_code_name, negotiation_reject_code_name,
+};
 use crate::types::{
     CashQuanta, CodMode, Dec128, ExecInst, Lots, MassCancelScope, MassCancelSide, OrderLookupBy,
     OrderType, Side, SignedLots, Ticks, Tif, TriggerOp, TriggerSource, connect_tls,
@@ -1162,7 +1164,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SbeOeClient<S> {
         match FixpMessage::decode(&neg_reply)? {
             FixpMessage::NegotiationResponse { .. } => {}
             FixpMessage::NegotiationReject { code, reason, .. } => {
-                return Err(Error::FixpReject { code, reason });
+                return Err(Error::FixpReject {
+                    step: "Negotiate",
+                    code,
+                    code_name: negotiation_reject_code_name(code),
+                    reason,
+                });
             }
             other => {
                 return Err(Error::SbeCodec(format!(
@@ -1192,9 +1199,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SbeOeClient<S> {
                 next_seq_no: 1,
                 keepalive_ms: keepalive_interval,
             }),
-            FixpMessage::EstablishmentReject { code, reason, .. } => {
-                Err(Error::FixpReject { code, reason })
-            }
+            FixpMessage::EstablishmentReject { code, reason, .. } => Err(Error::FixpReject {
+                step: "Establish",
+                code,
+                code_name: establishment_reject_code_name(code),
+                reason,
+            }),
             other => Err(Error::SbeCodec(format!(
                 "expected EstablishmentAck, got {other:?}"
             ))),
@@ -1896,5 +1906,114 @@ mod tests {
     #[tokio::test]
     async fn oe_client_resumes_after_timeout_mid_payload() {
         run_oe_split_timeout_scenario(20).await;
+    }
+
+    #[tokio::test]
+    async fn oe_negotiation_reject_names_step_code_and_unknown_numeric_code() {
+        use tokio::net::TcpListener;
+
+        for (code, reason, expected) in [
+            (0u8, "", "fixp Negotiate rejected (Credentials, code 0)"),
+            (
+                1u8,
+                "flow mismatch",
+                "fixp Negotiate rejected (FlowTypeNotSupported, code 1): flow mismatch",
+            ),
+            (99u8, "", "fixp Negotiate rejected (code 99)"),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let reason_owned = reason.to_owned();
+
+            let server = tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut srv_buf = BytesMut::with_capacity(512);
+                let neg_raw = read_sofh(&mut sock, &mut srv_buf).await.unwrap();
+                let (session_id, req_ts) = match FixpMessage::decode(&neg_raw).unwrap() {
+                    FixpMessage::Negotiate {
+                        session_id,
+                        timestamp,
+                        ..
+                    } => (session_id, timestamp),
+                    other => panic!("expected Negotiate, got {other:?}"),
+                };
+                let rej = FixpMessage::NegotiationReject {
+                    session_id,
+                    request_timestamp: req_ts,
+                    code,
+                    reason: reason_owned,
+                };
+                send_sofh(&mut sock, &rej.encode().unwrap()).await.unwrap();
+            });
+
+            let stream = TcpStream::connect(addr).await.unwrap();
+            let err = SbeOeClient::connect_stream(stream, 42, "bad-key", CodMode::On, 5_000)
+                .await
+                .unwrap_err();
+            assert_eq!(err.to_string(), expected);
+            server.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn oe_establishment_reject_names_step_code_and_unknown_numeric_code() {
+        use tokio::net::TcpListener;
+
+        for (code, reason, expected) in [
+            (0u8, "", "fixp Establish rejected (Unnegotiated, code 0)"),
+            (
+                4u8,
+                "expired",
+                "fixp Establish rejected (Credentials, code 4): expired",
+            ),
+            (42u8, "custom", "fixp Establish rejected (code 42): custom"),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let reason_owned = reason.to_owned();
+
+            let server = tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut srv_buf = BytesMut::with_capacity(512);
+                let neg_raw = read_sofh(&mut sock, &mut srv_buf).await.unwrap();
+                let (session_id, req_ts) = match FixpMessage::decode(&neg_raw).unwrap() {
+                    FixpMessage::Negotiate {
+                        session_id,
+                        timestamp,
+                        ..
+                    } => (session_id, timestamp),
+                    other => panic!("expected Negotiate, got {other:?}"),
+                };
+                let neg_resp = FixpMessage::NegotiationResponse {
+                    session_id,
+                    request_timestamp: req_ts,
+                    server_flow: FlowType::Idempotent.to_wire(),
+                    credentials: Vec::new(),
+                };
+                send_sofh(&mut sock, &neg_resp.encode().unwrap())
+                    .await
+                    .unwrap();
+
+                let est_raw = read_sofh(&mut sock, &mut srv_buf).await.unwrap();
+                let est_ts = match FixpMessage::decode(&est_raw).unwrap() {
+                    FixpMessage::Establish { timestamp, .. } => timestamp,
+                    other => panic!("expected Establish, got {other:?}"),
+                };
+                let rej = FixpMessage::EstablishmentReject {
+                    session_id,
+                    request_timestamp: est_ts,
+                    code,
+                    reason: reason_owned,
+                };
+                send_sofh(&mut sock, &rej.encode().unwrap()).await.unwrap();
+            });
+
+            let stream = TcpStream::connect(addr).await.unwrap();
+            let err = SbeOeClient::connect_stream(stream, 42, "tok.test", CodMode::On, 5_000)
+                .await
+                .unwrap_err();
+            assert_eq!(err.to_string(), expected);
+            server.await.unwrap();
+        }
     }
 }

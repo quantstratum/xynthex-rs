@@ -4,11 +4,16 @@
 //! wire frames for market data, order entry, and account state.
 
 use std::fmt;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
+use futures_util::stream::SplitSink;
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::net::TcpStream;
+use tokio::sync::{Mutex, mpsc};
+use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 
@@ -370,6 +375,54 @@ pub enum ServerMessage {
     Collateral(Value),
 }
 
+/// Typed view of a server WebSocket `error` frame ([`ServerMessage::Error`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WsErrorFrame {
+    /// Server reason string (for example `"NotAuthorized"` or `"Unsupported"`).
+    pub reason: String,
+    /// Optional request identifier (`id`) for `subscribe`, `unsubscribe`, or `openSession` errors.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u32>,
+    /// Optional instrument identifier on a refused `subscribe`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instrument: Option<u32>,
+    /// Optional client request correlation ID (`reqId`), serialized as a decimal string.
+    #[serde(
+        default,
+        rename = "reqId",
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "str_num::serialize_opt_u64",
+        deserialize_with = "str_num::deserialize_opt_u64"
+    )]
+    pub req_id: Option<u64>,
+    /// Optional client order ID (`clOrdId`), serialized as a decimal string.
+    #[serde(
+        default,
+        rename = "clOrdId",
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "str_num::serialize_opt_u64",
+        deserialize_with = "str_num::deserialize_opt_u64"
+    )]
+    pub cl_ord_id: Option<u64>,
+}
+
+impl ServerMessage {
+    /// Parses a [`ServerMessage::Error`] payload into a typed [`WsErrorFrame`].
+    ///
+    /// Returns `None` if `self` is not [`ServerMessage::Error`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Json`] if the error payload does not match [`WsErrorFrame`].
+    pub fn as_error_frame(&self) -> Option<Result<WsErrorFrame>> {
+        match self {
+            Self::Error(val) => Some(serde_json::from_value(val.clone()).map_err(Error::from)),
+            _ => None,
+        }
+    }
+}
+
 /// Parameters for [`WsClient::new_order`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NewOrderRequest {
@@ -427,16 +480,38 @@ pub struct PlaceTriggerParams {
     pub oco: u64,
 }
 
+type WsSink = SplitSink<WebSocketStream<MaybeTlsStream<TcpStream>>, Message>;
+
 /// Async WebSocket client for Xynthex (`/ws`).
+///
+/// On connect, `WsClient` splits the underlying WebSocket stream and spawns a
+/// background reader task that continuously reads incoming frames, answers
+/// server `Ping` frames with `Pong` even while the application is not calling
+/// [`Self::next_message`], queues decoded [`ServerMessage`] frames for
+/// [`Self::next_message`], and marks the connection closed as soon as the peer
+/// closes it so subsequent sends return [`Error::ConnectionClosed`].
 pub struct WsClient {
-    stream: WebSocketStream<MaybeTlsStream<TcpStream>>,
+    writer: Arc<Mutex<WsSink>>,
+    rx: mpsc::UnboundedReceiver<Result<ServerMessage>>,
+    closed: Arc<AtomicBool>,
+    reader_task: Option<JoinHandle<()>>,
     welcome: Value,
+}
+
+impl Drop for WsClient {
+    fn drop(&mut self) {
+        self.closed.store(true, Ordering::Release);
+        if let Some(handle) = self.reader_task.take() {
+            handle.abort();
+        }
+    }
 }
 
 impl fmt::Debug for WsClient {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("WsClient")
             .field("welcome", &self.welcome)
+            .field("closed", &self.closed.load(Ordering::Acquire))
             .finish_non_exhaustive()
     }
 }
@@ -450,18 +525,73 @@ impl WsClient {
     /// Returns [`Error::WebSocket`], [`Error::Json`], [`Error::ConnectionClosed`],
     /// or [`Error::Api`] if the server responds with an `error` frame.
     pub async fn connect(url: &str, token: &str) -> Result<Self> {
-        let (mut stream, _) = connect_async(url).await?;
+        let (ws_stream, _) = connect_async(url).await?;
+        let (sink, mut stream) = ws_stream.split();
+        let writer = Arc::new(Mutex::new(sink));
+        let closed = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::unbounded_channel::<Result<ServerMessage>>();
+
+        let reader_writer = Arc::clone(&writer);
+        let reader_closed = Arc::clone(&closed);
+        let reader_task = tokio::spawn(async move {
+            while let Some(item) = stream.next().await {
+                match item {
+                    Ok(Message::Text(text)) => {
+                        let parsed = serde_json::from_str::<ServerMessage>(text.as_str())
+                            .map_err(Error::from);
+                        if tx.send(parsed).is_err() {
+                            break;
+                        }
+                    }
+                    Ok(Message::Ping(payload)) => {
+                        let mut w = reader_writer.lock().await;
+                        if let Err(err) = w.send(Message::Pong(payload)).await {
+                            reader_closed.store(true, Ordering::Release);
+                            let _ = tx.send(Err(Error::from(err)));
+                            return;
+                        }
+                    }
+                    Ok(Message::Pong(_) | Message::Frame(_)) => {}
+                    Ok(Message::Close(_)) => {
+                        reader_closed.store(true, Ordering::Release);
+                        let _ = tx.send(Err(Error::ConnectionClosed));
+                        return;
+                    }
+                    Ok(Message::Binary(_)) => {
+                        if tx
+                            .send(Err(Error::InvalidConfig(
+                                "unexpected binary frame on json websocket".to_owned(),
+                            )))
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Err(err) => {
+                        reader_closed.store(true, Ordering::Release);
+                        let _ = tx.send(Err(Error::from(err)));
+                        return;
+                    }
+                }
+            }
+            reader_closed.store(true, Ordering::Release);
+            let _ = tx.send(Err(Error::ConnectionClosed));
+        });
+
+        let mut client = Self {
+            writer,
+            rx,
+            closed,
+            reader_task: Some(reader_task),
+            welcome: Value::Null,
+        };
+
         let hello = ClientMessage::Hello {
             protocol: WS_PROTOCOL_VERSION,
             token: token.to_owned(),
         };
-        let payload = serde_json::to_string(&hello)?;
-        stream.send(Message::Text(payload.into())).await?;
+        client.send_message(&hello).await?;
 
-        let mut client = Self {
-            stream,
-            welcome: Value::Null,
-        };
         match client.next_message().await? {
             ServerMessage::Welcome(w) => {
                 client.welcome = w;
@@ -487,10 +617,21 @@ impl WsClient {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Json`] or [`Error::WebSocket`].
+    /// Returns [`Error::ConnectionClosed`] if the connection has already closed,
+    /// or [`Error::Json`] / [`Error::WebSocket`].
     pub async fn send_message(&mut self, msg: &ClientMessage) -> Result<()> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(Error::ConnectionClosed);
+        }
         let text = serde_json::to_string(msg)?;
-        self.stream.send(Message::Text(text.into())).await?;
+        let mut w = self.writer.lock().await;
+        if self.closed.load(Ordering::Acquire) {
+            return Err(Error::ConnectionClosed);
+        }
+        if let Err(err) = w.send(Message::Text(text.into())).await {
+            self.closed.store(true, Ordering::Release);
+            return Err(err.into());
+        }
         Ok(())
     }
 
@@ -722,42 +863,33 @@ impl WsClient {
             .await
     }
 
-    /// Reads the next server JSON frame, automatically replying to WebSocket Ping frames.
+    /// Reads the next server JSON frame queued by the background reader task.
+    ///
+    /// Server WebSocket `Ping` frames are answered automatically in the background
+    /// even when the application is not awaiting `next_message`.
     ///
     /// # Errors
     ///
     /// Returns [`Error::ConnectionClosed`], [`Error::WebSocket`], or [`Error::Json`].
     pub async fn next_message(&mut self) -> Result<ServerMessage> {
-        loop {
-            let Some(item) = self.stream.next().await else {
-                return Err(Error::ConnectionClosed);
-            };
-            match item? {
-                Message::Text(text) => {
-                    let parsed = serde_json::from_str::<ServerMessage>(text.as_str())?;
-                    return Ok(parsed);
-                }
-                Message::Ping(payload) => {
-                    self.stream.send(Message::Pong(payload)).await?;
-                }
-                Message::Pong(_) | Message::Frame(_) => {}
-                Message::Close(_) => return Err(Error::ConnectionClosed),
-                Message::Binary(_) => {
-                    return Err(Error::InvalidConfig(
-                        "unexpected binary frame on json websocket".to_owned(),
-                    ));
-                }
-            }
-        }
+        self.rx.recv().await.unwrap_or(Err(Error::ConnectionClosed))
     }
 
-    /// Sends a WebSocket close frame.
+    /// Sends a WebSocket close frame and stops the background reader task.
     ///
     /// # Errors
     ///
     /// Returns [`Error::WebSocket`].
     pub async fn close(&mut self) -> Result<()> {
-        self.stream.close(None).await?;
+        self.closed.store(true, Ordering::Release);
+        let res = {
+            let mut w = self.writer.lock().await;
+            w.close().await
+        };
+        if let Some(handle) = self.reader_task.take() {
+            handle.abort();
+        }
+        res?;
         Ok(())
     }
 }
@@ -952,5 +1084,188 @@ mod tests {
             panic!("expected ServerMessage::SessionClosed");
         };
         assert_eq!(val["closeReason"], "takenOver");
+    }
+
+    #[test]
+    fn ws_error_frame_decodes_optional_req_id_and_cl_ord_id() {
+        let with_ids = r#"{"type":"error","reason":"Unsupported","reqId":"77","clOrdId":"1001"}"#;
+        let parsed = serde_json::from_str::<ServerMessage>(with_ids).unwrap();
+        let err_frame = parsed.as_error_frame().unwrap().unwrap();
+        assert_eq!(
+            err_frame,
+            WsErrorFrame {
+                reason: "Unsupported".to_owned(),
+                id: None,
+                instrument: None,
+                req_id: Some(77),
+                cl_ord_id: Some(1001),
+            }
+        );
+
+        let minimal = r#"{"type":"error","reason":"NotAuthorized"}"#;
+        let parsed_min = serde_json::from_str::<ServerMessage>(minimal).unwrap();
+        let err_min = parsed_min.as_error_frame().unwrap().unwrap();
+        assert_eq!(
+            err_min,
+            WsErrorFrame {
+                reason: "NotAuthorized".to_owned(),
+                id: None,
+                instrument: None,
+                req_id: None,
+                cl_ord_id: None,
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn ws_idle_client_answers_pings_in_background_and_accepts_order() {
+        use std::time::Duration;
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::accept_async;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(sock).await.unwrap();
+
+            // Expect hello and reply with welcome.
+            let hello = ws.next().await.unwrap().unwrap();
+            assert!(matches!(hello, Message::Text(_)));
+            ws.send(Message::Text(
+                r#"{"type":"welcome","protocol":1,"feed":1,"heartbeatMs":40}"#.into(),
+            ))
+            .await
+            .unwrap();
+
+            // Send 5 pings (exceeding 3 heartbeat intervals) while client is idle.
+            let mut missed_pongs = 0u32;
+            let mut pongs_received = 0u32;
+            for i in 0u8..5 {
+                ws.send(Message::Ping(vec![i].into())).await.unwrap();
+                match tokio::time::timeout(Duration::from_millis(200), ws.next()).await {
+                    Ok(Some(Ok(Message::Pong(p)))) if p.as_ref() == [i] => {
+                        missed_pongs = 0;
+                        pongs_received += 1;
+                    }
+                    _ => {
+                        missed_pongs += 1;
+                        if missed_pongs >= 3 {
+                            let _ = ws.close(None).await;
+                            panic!("client missed 3 consecutive pongs (HeartbeatTimeout)");
+                        }
+                    }
+                }
+                tokio::time::sleep(Duration::from_millis(35)).await;
+            }
+            assert_eq!(pongs_received, 5);
+
+            // Now expect the client's newOrder frame and reply with orderAccepted.
+            let order_frame = tokio::time::timeout(Duration::from_secs(2), ws.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let Message::Text(order_text) = order_frame else {
+                panic!("expected Text order frame, got {order_frame:?}");
+            };
+            let order_val: Value = serde_json::from_str(order_text.as_str()).unwrap();
+            assert_eq!(order_val["type"], "newOrder");
+            assert_eq!(order_val["clOrdId"], "5001");
+
+            ws.send(Message::Text(
+                r#"{"type":"orderAccepted","orderId":"99","clOrdId":"5001"}"#.into(),
+            ))
+            .await
+            .unwrap();
+        });
+
+        let url = format!("ws://{addr}/ws");
+        let mut client = WsClient::connect(&url, "tok.test").await.unwrap();
+
+        // Remain idle without calling next_message() for > 3 ping intervals.
+        tokio::time::sleep(Duration::from_millis(250)).await;
+
+        client
+            .new_order(NewOrderRequest {
+                req_id: 1,
+                cl_ord_id: 5001,
+                instrument: 1,
+                side: Side::Buy,
+                qty: Lots(10),
+                ord_type: OrderType::Limit,
+                price: Ticks(10_000),
+                tif: Tif::Gtc,
+                post_only: false,
+                reduce_only: false,
+            })
+            .await
+            .unwrap();
+
+        let reply = tokio::time::timeout(Duration::from_secs(2), client.next_message())
+            .await
+            .unwrap()
+            .unwrap();
+        let ServerMessage::OrderAccepted(val) = reply else {
+            panic!("expected OrderAccepted, got {reply:?}");
+        };
+        assert_eq!(val["clOrdId"], "5001");
+
+        client.close().await.unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn ws_send_returns_error_after_server_closes_connection() {
+        use std::time::Duration;
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::accept_async;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(sock).await.unwrap();
+
+            let hello = ws.next().await.unwrap().unwrap();
+            assert!(matches!(hello, Message::Text(_)));
+            ws.send(Message::Text(
+                r#"{"type":"welcome","protocol":1,"feed":1}"#.into(),
+            ))
+            .await
+            .unwrap();
+
+            // Close the connection from the server side.
+            ws.close(None).await.unwrap();
+        });
+
+        let url = format!("ws://{addr}/ws");
+        let mut client = WsClient::connect(&url, "tok.test").await.unwrap();
+        server.await.unwrap();
+
+        // Wait briefly for the background reader to observe the Close frame.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let send_err = client
+            .new_order(NewOrderRequest {
+                req_id: 2,
+                cl_ord_id: 5002,
+                instrument: 1,
+                side: Side::Buy,
+                qty: Lots(1),
+                ord_type: OrderType::Limit,
+                price: Ticks(10_000),
+                tif: Tif::Gtc,
+                post_only: false,
+                reduce_only: false,
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(send_err, Error::ConnectionClosed),
+            "expected ConnectionClosed, got {send_err:?}"
+        );
     }
 }
