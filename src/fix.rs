@@ -4,7 +4,7 @@
 //! SOH-delimited FIX 4.4 encoder/decoder.
 
 use std::fmt;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::BytesMut;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -24,6 +24,11 @@ pub const FIX_TARGET_COMP_ID: &str = "XYNTHEX";
 
 /// ASCII Start-Of-Header delimiter (`0x01`).
 pub const SOH: u8 = 0x01;
+
+/// Default FIX 4.4 heartbeat interval in seconds used before logon negotiation.
+pub const DEFAULT_FIX_HEARTBEAT_SECS: u64 = 30;
+
+const FIX_LIVENESS_MULTIPLIER: u64 = 3;
 
 /// Parsed FIX 4.4 message type (`MsgType`, tag 35).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -393,6 +398,8 @@ pub struct FixClient<S = TlsStream<TcpStream>> {
     sender_comp_id: String,
     token: String,
     next_seq_num: u64,
+    liveness_timeout: Duration,
+    heartbeat_timeout_ms: Option<u64>,
     closed: bool,
 }
 
@@ -402,6 +409,8 @@ impl<S> fmt::Debug for FixClient<S> {
             .field("account_id", &self.account_id)
             .field("sender_comp_id", &self.sender_comp_id)
             .field("next_seq_num", &self.next_seq_num)
+            .field("liveness_timeout", &self.liveness_timeout)
+            .field("heartbeat_timeout_ms", &self.heartbeat_timeout_ms)
             .field("closed", &self.closed)
             .field("token", &"<redacted>")
             .finish_non_exhaustive()
@@ -436,6 +445,10 @@ impl<S> FixClient<S> {
             sender_comp_id: format!("ACC{account_id}"),
             token: token.into(),
             next_seq_num: 1,
+            liveness_timeout: Duration::from_secs(
+                DEFAULT_FIX_HEARTBEAT_SECS.saturating_mul(FIX_LIVENESS_MULTIPLIER),
+            ),
+            heartbeat_timeout_ms: None,
             closed: false,
         }
     }
@@ -444,6 +457,29 @@ impl<S> FixClient<S> {
     #[must_use]
     pub fn sender_comp_id(&self) -> &str {
         &self.sender_comp_id
+    }
+
+    /// Returns the silent-cut liveness limit (`3 * HeartBtInt`, defaulting to 90 s).
+    #[must_use]
+    #[inline]
+    pub const fn liveness_timeout(&self) -> Duration {
+        self.liveness_timeout
+    }
+
+    /// Overrides the silent-cut liveness limit enforced by [`Self::next_message`].
+    #[inline]
+    pub const fn set_liveness_timeout(&mut self, timeout: Duration) {
+        self.liveness_timeout = timeout;
+    }
+
+    fn closed_error(&self) -> Option<Error> {
+        if let Some(limit_ms) = self.heartbeat_timeout_ms {
+            return Some(Error::HeartbeatTimeout { limit_ms });
+        }
+        if self.closed {
+            return Some(Error::ConnectionClosed);
+        }
+        None
     }
 }
 
@@ -456,14 +492,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin> FixClient<S> {
     /// Returns [`Error::ConnectionClosed`], [`Error::Io`], or [`Error::InvalidConfig`]
     /// if `heartbeat_secs` is not in `1..=120`.
     pub async fn logon(&mut self, heartbeat_secs: u16, cod: Option<bool>) -> Result<()> {
-        if self.closed {
-            return Err(Error::ConnectionClosed);
+        if let Some(err) = self.closed_error() {
+            return Err(err);
         }
         if !(1..=120).contains(&heartbeat_secs) {
             return Err(Error::InvalidConfig(format!(
                 "FIX HeartBtInt must be 1..=120, got {heartbeat_secs}"
             )));
         }
+        self.liveness_timeout =
+            Duration::from_secs(u64::from(heartbeat_secs).saturating_mul(FIX_LIVENESS_MULTIPLIER));
         self.next_seq_num = 1;
         let mut body = vec![
             (98, "0".to_owned()),
@@ -484,8 +522,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> FixClient<S> {
     ///
     /// Returns [`Error::ConnectionClosed`] or [`Error::Io`].
     pub async fn logout(&mut self, text: Option<&str>) -> Result<()> {
-        if self.closed {
-            return Err(Error::ConnectionClosed);
+        if let Some(err) = self.closed_error() {
+            return Err(err);
         }
         let mut body = Vec::new();
         if let Some(t) = text {
@@ -500,8 +538,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> FixClient<S> {
     ///
     /// Returns [`Error::ConnectionClosed`] or [`Error::Io`].
     pub async fn heartbeat(&mut self, test_req_id: Option<&str>) -> Result<()> {
-        if self.closed {
-            return Err(Error::ConnectionClosed);
+        if let Some(err) = self.closed_error() {
+            return Err(err);
         }
         let mut body = Vec::new();
         if let Some(id) = test_req_id {
@@ -516,8 +554,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> FixClient<S> {
     ///
     /// Returns [`Error::ConnectionClosed`] or [`Error::Io`].
     pub async fn test_request(&mut self, test_req_id: &str) -> Result<()> {
-        if self.closed {
-            return Err(Error::ConnectionClosed);
+        if let Some(err) = self.closed_error() {
+            return Err(err);
         }
         self.send_raw("1", &[(112, test_req_id.to_owned())]).await
     }
@@ -548,8 +586,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> FixClient<S> {
         trigger_source: Option<TriggerSource>,
         oco_group: Option<u64>,
     ) -> Result<()> {
-        if self.closed {
-            return Err(Error::ConnectionClosed);
+        if let Some(err) = self.closed_error() {
+            return Err(err);
         }
         let body = build_new_order_single_body(
             self.account_id,
@@ -590,8 +628,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> FixClient<S> {
         security_id: Option<u32>,
         side: Option<Side>,
     ) -> Result<()> {
-        if self.closed {
-            return Err(Error::ConnectionClosed);
+        if let Some(err) = self.closed_error() {
+            return Err(err);
         }
         let body = build_mass_cancel_request_body(
             cl_ord_id,
@@ -621,8 +659,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> FixClient<S> {
         side: Side,
         qty: Option<Lots>,
     ) -> Result<()> {
-        if self.closed {
-            return Err(Error::ConnectionClosed);
+        if let Some(err) = self.closed_error() {
+            return Err(err);
         }
         if cl_ord_id == 0 {
             return Err(Error::InvalidConfig("ClOrdID (11) must be >= 1".to_owned()));
@@ -667,8 +705,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> FixClient<S> {
         qty: Lots,
         price: &str,
     ) -> Result<()> {
-        if self.closed {
-            return Err(Error::ConnectionClosed);
+        if let Some(err) = self.closed_error() {
+            return Err(err);
         }
         if cl_ord_id == 0 {
             return Err(Error::InvalidConfig("ClOrdID (11) must be >= 1".to_owned()));
@@ -708,8 +746,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> FixClient<S> {
         security_req_id: &str,
         subscription_type: Option<u8>,
     ) -> Result<()> {
-        if self.closed {
-            return Err(Error::ConnectionClosed);
+        if let Some(err) = self.closed_error() {
+            return Err(err);
         }
         let mut body = vec![(320, security_req_id.to_owned()), (559, "4".to_owned())];
         if let Some(sub) = subscription_type {
@@ -728,8 +766,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> FixClient<S> {
         req_id: &str,
         from_account_seq: u64,
     ) -> Result<()> {
-        if self.closed {
-            return Err(Error::ConnectionClosed);
+        if let Some(err) = self.closed_error() {
+            return Err(err);
         }
         let body = vec![
             (20003, req_id.to_owned()),
@@ -740,37 +778,63 @@ impl<S: AsyncRead + AsyncWrite + Unpin> FixClient<S> {
 
     /// Reads and decodes the next FIX 4.4 message from the TLS stream.
     ///
+    /// Enforces the negotiated liveness limit (`3 * HeartBtInt`, defaulting to 90 s).
+    /// If nothing arrives within that window, marks the session closed and returns
+    /// [`Error::HeartbeatTimeout`]; every subsequent read or send also returns
+    /// [`Error::HeartbeatTimeout`].
+    ///
     /// # Errors
     ///
-    /// Returns [`Error::ConnectionClosed`], [`Error::Io`], or [`Error::FixProtocol`].
+    /// Returns [`Error::HeartbeatTimeout`], [`Error::ConnectionClosed`], [`Error::Io`],
+    /// or [`Error::FixProtocol`].
     pub async fn next_message(&mut self) -> Result<FixMessage> {
+        if let Some(err) = self.closed_error() {
+            return Err(err);
+        }
+        let limit = self.liveness_timeout;
+        let deadline = tokio::time::Instant::now() + limit;
         loop {
             if let Some(raw) = try_extract_frame(&mut self.read_buf)? {
                 let msg = decode_message(&raw)?;
+                if msg.msg_type == FixMsgType::Logon
+                    && let Some(hb_str) = msg.get(108)
+                    && let Ok(hb_secs) = hb_str.parse::<u64>()
+                    && hb_secs > 0
+                {
+                    self.liveness_timeout =
+                        Duration::from_secs(hb_secs.saturating_mul(FIX_LIVENESS_MULTIPLIER));
+                }
                 if msg.msg_type == FixMsgType::Logout {
                     self.closed = true;
                 }
                 return Ok(msg);
             }
-            match self.stream.read_buf(&mut self.read_buf).await {
-                Ok(0) => {
+            match tokio::time::timeout_at(deadline, self.stream.read_buf(&mut self.read_buf)).await
+            {
+                Ok(Ok(0)) => {
                     self.closed = true;
                     return Err(Error::ConnectionClosed);
                 }
-                Ok(_) => {}
-                Err(err) => {
+                Ok(Ok(_)) => {}
+                Ok(Err(err)) => {
                     if err.kind() != std::io::ErrorKind::TimedOut {
                         self.closed = true;
                     }
                     return Err(err.into());
+                }
+                Err(_) => {
+                    let limit_ms = u64::try_from(limit.as_millis()).unwrap_or(u64::MAX);
+                    self.closed = true;
+                    self.heartbeat_timeout_ms = Some(limit_ms);
+                    return Err(Error::HeartbeatTimeout { limit_ms });
                 }
             }
         }
     }
 
     async fn send_raw(&mut self, msg_type: &str, body: &[(u32, String)]) -> Result<()> {
-        if self.closed {
-            return Err(Error::ConnectionClosed);
+        if let Some(err) = self.closed_error() {
+            return Err(err);
         }
         let seq = self.next_seq_num;
         let next = seq.checked_add(1).ok_or(Error::Overflow("fix seq_num"))?;
@@ -1249,6 +1313,167 @@ mod tests {
 
         drop(client);
         done.notify_one();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn fix_silent_network_cut_returns_heartbeat_timeout_on_read_and_send() {
+        use std::sync::Arc;
+        use tokio::net::TcpListener;
+        use tokio::sync::Notify;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hold_open = Arc::new(Notify::new());
+        let server_hold = Arc::clone(&hold_open);
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = BytesMut::with_capacity(512);
+            loop {
+                if let Some(raw) = try_extract_frame(&mut buf).unwrap() {
+                    let msg = decode_message(&raw).unwrap();
+                    assert_eq!(msg.msg_type, FixMsgType::Logon);
+                    break;
+                }
+                let n = sock.read_buf(&mut buf).await.unwrap();
+                assert!(n > 0);
+            }
+
+            let logon_ack = encode_message(
+                "A",
+                1,
+                FIX_TARGET_COMP_ID,
+                "ACC42",
+                "20261226-12:00:00.000",
+                &[(98, "0".to_owned()), (108, "5".to_owned())],
+            );
+            sock.write_all(&logon_ack).await.unwrap();
+            sock.flush().await.unwrap();
+
+            // Stay silent while keeping the TCP connection open.
+            server_hold.notified().await;
+            drop(sock);
+        });
+
+        let stream = TcpStream::connect(addr).await.unwrap();
+        let mut client = FixClient::from_stream(stream, 42, "tok.test");
+        client.logon(5, None).await.unwrap();
+        let ack = client.next_message().await.unwrap();
+        assert_eq!(ack.msg_type, FixMsgType::Logon);
+        assert_eq!(client.liveness_timeout(), Duration::from_secs(15));
+
+        // Shorten liveness limit to 150ms (3 * 50ms) for fast loopback verification.
+        client.set_liveness_timeout(Duration::from_millis(150));
+
+        let read_err = tokio::time::timeout(Duration::from_secs(1), client.next_message())
+            .await
+            .expect("pending FIX read must return within liveness limit")
+            .unwrap_err();
+        assert!(
+            matches!(read_err, Error::HeartbeatTimeout { limit_ms: 150 }),
+            "expected HeartbeatTimeout(150), got {read_err:?}"
+        );
+
+        let send_err = client
+            .new_order_single(
+                1001,
+                Some("XYZ-PERP"),
+                None,
+                Side::Buy,
+                Lots(1),
+                FixOrdType::Limit,
+                Some("100.00"),
+                None,
+                Some(Tif::Gtc),
+                ExecInst::NONE,
+                None,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(send_err, Error::HeartbeatTimeout { limit_ms: 150 }),
+            "expected HeartbeatTimeout(150) on send, got {send_err:?}"
+        );
+
+        hold_open.notify_one();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn fix_quiet_healthy_session_with_heartbeats_stays_alive() {
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = BytesMut::with_capacity(512);
+            loop {
+                if let Some(raw) = try_extract_frame(&mut buf).unwrap() {
+                    let msg = decode_message(&raw).unwrap();
+                    assert_eq!(msg.msg_type, FixMsgType::Logon);
+                    break;
+                }
+                let n = sock.read_buf(&mut buf).await.unwrap();
+                assert!(n > 0);
+            }
+
+            let logon_ack = encode_message(
+                "A",
+                1,
+                FIX_TARGET_COMP_ID,
+                "ACC42",
+                "20261226-12:00:00.000",
+                &[(98, "0".to_owned()), (108, "5".to_owned())],
+            );
+            sock.write_all(&logon_ack).await.unwrap();
+            sock.flush().await.unwrap();
+
+            // Send 5 heartbeats spaced 50ms apart (>4 intervals, total ~250ms > 150ms limit).
+            for seq in 2u64..=6 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                let hb = encode_message(
+                    "0",
+                    seq,
+                    FIX_TARGET_COMP_ID,
+                    "ACC42",
+                    "20261226-12:00:00.000",
+                    &[],
+                );
+                sock.write_all(&hb).await.unwrap();
+                sock.flush().await.unwrap();
+            }
+
+            // Expect a client heartbeat confirming the session remained open.
+            loop {
+                if let Some(raw) = try_extract_frame(&mut buf).unwrap() {
+                    let msg = decode_message(&raw).unwrap();
+                    assert_eq!(msg.msg_type, FixMsgType::Heartbeat);
+                    break;
+                }
+                let n = sock.read_buf(&mut buf).await.unwrap();
+                assert!(n > 0);
+            }
+        });
+
+        let stream = TcpStream::connect(addr).await.unwrap();
+        let mut client = FixClient::from_stream(stream, 42, "tok.test");
+        client.logon(5, None).await.unwrap();
+        let ack = client.next_message().await.unwrap();
+        assert_eq!(ack.msg_type, FixMsgType::Logon);
+
+        client.set_liveness_timeout(Duration::from_millis(150));
+
+        for _ in 0..5 {
+            let msg = client.next_message().await.unwrap();
+            assert_eq!(msg.msg_type, FixMsgType::Heartbeat);
+        }
+
+        // Session is still healthy and accepts sends.
+        client.heartbeat(None).await.unwrap();
         server.await.unwrap();
     }
 }

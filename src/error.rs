@@ -62,6 +62,14 @@ pub enum Error {
         limit: usize,
     },
 
+    /// No message or heartbeat arrived from the server within the session liveness limit
+    /// and the session was closed.
+    #[error("heartbeat timeout: no data arrived from server for {limit_ms} ms")]
+    HeartbeatTimeout {
+        /// Liveness limit in milliseconds (three heartbeat or keepalive intervals).
+        limit_ms: u64,
+    },
+
     /// Operation timed out.
     #[error("operation timed out")]
     Timeout,

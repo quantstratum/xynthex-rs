@@ -3,7 +3,9 @@
 //! Unit and loopback mock-server tests (HTTP + WebSocket) for Phase 2
 //! composite trading actions (`xynthex_rs::trading`).
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
@@ -12,10 +14,11 @@ use tokio::net::TcpListener;
 use tokio_tungstenite::accept_async;
 use tokio_tungstenite::tungstenite::Message;
 
+use xynthex_rs::Error;
 use xynthex_rs::rest::RestClient;
 use xynthex_rs::trading::{
     CloseOptions, ClosePositionPlan, CloseSkipReason, INVALID_GROUP_SIZE_ERROR, InstrumentLimits,
-    OVERSIZE_SKIP_DETAIL, OpenOrderRef, PositionInput, TpSlRequest, TriggerTicket,
+    OVERSIZE_SKIP_DETAIL, OpenOrderRef, PositionInput, ReadRetryConfig, TpSlRequest, TriggerTicket,
     build_tp_sl_tickets, plan_close_all, plan_close_position,
 };
 use xynthex_rs::types::{
@@ -1174,4 +1177,170 @@ async fn ws_replace_triggers_and_place_triggers_again_end_to_end() {
     assert_eq!(again[1].placed.len(), 2);
     assert_eq!(again[1].oco_group, 801);
     assert_eq!(again[2].error.as_deref(), Some(INVALID_GROUP_SIZE_ERROR));
+}
+
+// ---------------------------------------------------------------------------
+// REST Read Retry on 503 IngressFull:hub Tests (Issue #15)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn rest_trading_retries_read_on_503_ingress_full_and_succeeds() {
+    let pos_attempts = Arc::new(AtomicUsize::new(0));
+    let pos_attempts_srv = Arc::clone(&pos_attempts);
+
+    // Expect: 2x 503 GET positions + 1x 200 GET positions + 1x 200 GET instruments + 1x 200 POST order
+    let (base, recorded, handle) = spawn_http_router(5, move |method, path, body| {
+        if method == "GET" && path.starts_with("/api/v1/positions") {
+            let n = pos_attempts_srv.fetch_add(1, Ordering::SeqCst);
+            if n < 2 {
+                (
+                    "503 Service Unavailable",
+                    json!({"reason": "IngressFull:hub"}).to_string(),
+                )
+            } else {
+                let ans = json!({
+                    "seq": "10", "t": "1000",
+                    "positions": [
+                        {"positionId": "1", "instrument": 1, "lots": "10", "basis": "100", "realised": "0", "fees": "0", "funding": "0"}
+                    ],
+                    "next": null
+                });
+                ("200 OK", ans.to_string())
+            }
+        } else if method == "GET" && path.starts_with("/api/v1/instruments") {
+            ("200 OK", sample_instruments_json())
+        } else if method == "POST" && path == "/api/v1/orders" {
+            let parsed: Value = serde_json::from_str(body).unwrap();
+            let cl = parsed["clOrdId"].as_str().unwrap();
+            (
+                "200 OK",
+                json!({"outcome": "accepted", "orderId": "901", "clOrdId": cl, "reports": []})
+                    .to_string(),
+            )
+        } else {
+            panic!("unexpected request: {method} {path}");
+        }
+    })
+    .await;
+
+    let client = RestClient::new(base, Some("tok")).unwrap();
+    let mut trading = client
+        .trading(100)
+        .unwrap()
+        .with_read_retry(ReadRetryConfig {
+            max_wait: Duration::from_secs(2),
+            initial_delay: Duration::from_millis(10),
+            max_delay: Duration::from_millis(40),
+        });
+
+    let res = trading.close_position(1, false).await.unwrap();
+    handle.await.unwrap();
+
+    assert_eq!(pos_attempts.load(Ordering::SeqCst), 3);
+    assert_eq!(res.sent.len(), 1);
+    assert!(res.failures.is_empty());
+    assert_eq!(recorded.lock().unwrap().len(), 5);
+}
+
+#[tokio::test]
+async fn rest_trading_read_retry_exhausted_preserves_503_and_reason() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let attempts_srv = Arc::clone(&attempts);
+
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            attempts_srv.fetch_add(1, Ordering::SeqCst);
+            let mut buf = [0u8; 4096];
+            let _ = socket.read(&mut buf).await;
+            let resp_body = json!({"reason": "IngressFull:hub"}).to_string();
+            let resp = format!(
+                "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                resp_body.len()
+            );
+            let _ = socket.write_all(resp.as_bytes()).await;
+            let _ = socket.shutdown().await;
+        }
+    });
+
+    let client = RestClient::new(format!("http://{addr}"), Some("tok")).unwrap();
+    let mut trading = client
+        .trading(200)
+        .unwrap()
+        .with_read_retry(ReadRetryConfig {
+            max_wait: Duration::from_millis(80),
+            initial_delay: Duration::from_millis(15),
+            max_delay: Duration::from_millis(30),
+        });
+
+    let err = trading.close_position(1, false).await.unwrap_err();
+    server.abort();
+
+    assert!(
+        attempts.load(Ordering::SeqCst) >= 2,
+        "expected at least 2 attempts before retry budget exhausted"
+    );
+    match err {
+        Error::Api { status, reason } => {
+            assert_eq!(status, 503);
+            assert_eq!(reason, "IngressFull:hub");
+        }
+        other => panic!("expected Error::Api(503, IngressFull:hub), got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn rest_trading_never_retries_503_on_order_write() {
+    // Expect exactly 3 requests: GET positions, GET instruments, and ONE POST /api/v1/orders (never retried!)
+    let (base, recorded, handle) = spawn_http_router(3, |method, path, _body| {
+        if method == "GET" && path.starts_with("/api/v1/positions") {
+            let ans = json!({
+                "seq": "10", "t": "1000",
+                "positions": [
+                    {"positionId": "1", "instrument": 1, "lots": "10", "basis": "100", "realised": "0", "fees": "0", "funding": "0"}
+                ],
+                "next": null
+            });
+            ("200 OK", ans.to_string())
+        } else if method == "GET" && path.starts_with("/api/v1/instruments") {
+            ("200 OK", sample_instruments_json())
+        } else if method == "POST" && path == "/api/v1/orders" {
+            (
+                "503 Service Unavailable",
+                json!({"reason": "IngressFull:hub"}).to_string(),
+            )
+        } else {
+            panic!("unexpected request: {method} {path}");
+        }
+    })
+    .await;
+
+    let client = RestClient::new(base, Some("tok")).unwrap();
+    let mut trading = client
+        .trading(300)
+        .unwrap()
+        .with_read_retry(ReadRetryConfig {
+            max_wait: Duration::from_secs(2),
+            initial_delay: Duration::from_millis(10),
+            max_delay: Duration::from_millis(40),
+        });
+
+    let res = trading.close_position(1, false).await.unwrap();
+    handle.await.unwrap();
+
+    assert!(res.sent.is_empty());
+    assert_eq!(res.failures.len(), 1);
+    assert!(res.failures[0].reason.contains("503"));
+    assert!(res.failures[0].reason.contains("IngressFull:hub"));
+
+    let reqs = recorded.lock().unwrap();
+    let post_count = reqs
+        .iter()
+        .filter(|(m, p)| m == "POST" && p == "/api/v1/orders")
+        .count();
+    assert_eq!(post_count, 1, "POST /api/v1/orders must never be retried");
 }

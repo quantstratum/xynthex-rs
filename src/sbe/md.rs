@@ -4,6 +4,7 @@
 //! `1..=24`) and async [`SbeMdClient`] over TLS (`xynthex.quantstratum.com:9880`).
 
 use std::fmt;
+use std::time::Duration;
 
 use bytes::{Buf, BytesMut};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -913,11 +914,27 @@ const fn app_header(block_length: u16, template_id: u16) -> SbeHeader {
     }
 }
 
+/// Default SBE Market Data heartbeat interval in milliseconds used if `MdLogonAck.heartbeat_ms` is `0`.
+pub const DEFAULT_SBE_MD_HEARTBEAT_MS: u64 = 5_000;
+
+const SBE_MD_LIVENESS_MULTIPLIER: u64 = 3;
+
+const fn md_liveness_timeout(heartbeat_ms: u32) -> Duration {
+    let base = if heartbeat_ms > 0 {
+        heartbeat_ms as u64
+    } else {
+        DEFAULT_SBE_MD_HEARTBEAT_MS
+    };
+    Duration::from_millis(base.saturating_mul(SBE_MD_LIVENESS_MULTIPLIER))
+}
+
 /// Async SBE Market Data client over TLS (`xynthex.quantstratum.com:9880`).
 pub struct SbeMdClient<S = TlsStream<TcpStream>> {
     stream: S,
     read_buf: BytesMut,
     logon_ack: MdLogonAck,
+    liveness_timeout: Duration,
+    heartbeat_timeout_ms: Option<u64>,
     closed: bool,
 }
 
@@ -925,6 +942,8 @@ impl<S> fmt::Debug for SbeMdClient<S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SbeMdClient")
             .field("logon_ack", &self.logon_ack)
+            .field("liveness_timeout", &self.liveness_timeout)
+            .field("heartbeat_timeout_ms", &self.heartbeat_timeout_ms)
             .field("closed", &self.closed)
             .finish_non_exhaustive()
     }
@@ -950,6 +969,24 @@ impl<S> SbeMdClient<S> {
     pub const fn logon_ack(&self) -> MdLogonAck {
         self.logon_ack
     }
+
+    /// Returns the silent-cut liveness limit (`3 * logon_ack.heartbeat_ms`, defaulting
+    /// to `15_000 ms` when `heartbeat_ms` is `0`).
+    #[must_use]
+    #[inline]
+    pub const fn liveness_timeout(&self) -> Duration {
+        self.liveness_timeout
+    }
+
+    fn closed_error(&self) -> Option<Error> {
+        if let Some(limit_ms) = self.heartbeat_timeout_ms {
+            return Some(Error::HeartbeatTimeout { limit_ms });
+        }
+        if self.closed {
+            return Some(Error::ConnectionClosed);
+        }
+        None
+    }
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> SbeMdClient<S> {
@@ -966,6 +1003,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SbeMdClient<S> {
                 stream,
                 read_buf,
                 logon_ack: ack,
+                liveness_timeout: md_liveness_timeout(ack.heartbeat_ms),
+                heartbeat_timeout_ms: None,
                 closed: false,
             }),
             SbeMdMessage::MdLogonReject { reason } => Err(Error::SbeMdReject { reason }),
@@ -987,8 +1026,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SbeMdClient<S> {
         scope: SbeScope,
         instruments: &[u32],
     ) -> Result<()> {
-        if self.closed {
-            return Err(Error::ConnectionClosed);
+        if let Some(err) = self.closed_error() {
+            return Err(err);
         }
         let raw = encode_subscribe(request_id, scope, instruments)?;
         self.send_framed(&raw).await
@@ -998,16 +1037,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SbeMdClient<S> {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::ConnectionClosed`], [`Error::Io`], [`Error::SbeCodec`],
-    /// or [`Error::Overflow`].
+    /// Returns [`Error::HeartbeatTimeout`], [`Error::ConnectionClosed`], [`Error::Io`],
+    /// [`Error::SbeCodec`], or [`Error::Overflow`].
     pub async fn unsubscribe(
         &mut self,
         request_id: u32,
         scope: SbeScope,
         instruments: &[u32],
     ) -> Result<()> {
-        if self.closed {
-            return Err(Error::ConnectionClosed);
+        if let Some(err) = self.closed_error() {
+            return Err(err);
         }
         let raw = encode_unsubscribe(request_id, scope, instruments)?;
         self.send_framed(&raw).await
@@ -1019,30 +1058,49 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SbeMdClient<S> {
     /// cancelling this future (for example via `tokio::time::timeout`) does not
     /// lose bytes or desynchronize the session.
     ///
+    /// Enforces the negotiated liveness limit (`3 * logon_ack.heartbeat_ms`). If
+    /// nothing arrives within that window, marks the session closed and returns
+    /// [`Error::HeartbeatTimeout`]; every subsequent read or send also returns
+    /// [`Error::HeartbeatTimeout`].
+    ///
     /// # Errors
     ///
-    /// Returns [`Error::ConnectionClosed`], [`Error::Io`], or [`Error::SbeCodec`].
+    /// Returns [`Error::HeartbeatTimeout`], [`Error::ConnectionClosed`], [`Error::Io`],
+    /// or [`Error::SbeCodec`].
     pub async fn next_message(&mut self) -> Result<SbeMdMessage> {
-        let payload = match read_md_frame(&mut self.stream, &mut self.read_buf).await {
-            Ok(payload) => payload,
-            Err(Error::ConnectionClosed) => {
-                self.closed = true;
-                return Err(Error::ConnectionClosed);
-            }
-            Err(Error::Io(err)) => {
-                if err.kind() != std::io::ErrorKind::TimedOut {
+        if let Some(err) = self.closed_error() {
+            return Err(err);
+        }
+        let limit = self.liveness_timeout;
+        let payload =
+            match tokio::time::timeout(limit, read_md_frame(&mut self.stream, &mut self.read_buf))
+                .await
+            {
+                Ok(Ok(payload)) => payload,
+                Ok(Err(Error::ConnectionClosed)) => {
                     self.closed = true;
+                    return Err(Error::ConnectionClosed);
                 }
-                return Err(Error::Io(err));
-            }
-            Err(err) => return Err(err),
-        };
+                Ok(Err(Error::Io(err))) => {
+                    if err.kind() != std::io::ErrorKind::TimedOut {
+                        self.closed = true;
+                    }
+                    return Err(Error::Io(err));
+                }
+                Ok(Err(err)) => return Err(err),
+                Err(_) => {
+                    let limit_ms = u64::try_from(limit.as_millis()).unwrap_or(u64::MAX);
+                    self.closed = true;
+                    self.heartbeat_timeout_ms = Some(limit_ms);
+                    return Err(Error::HeartbeatTimeout { limit_ms });
+                }
+            };
         decode_md_message(&payload)
     }
 
     async fn send_framed(&mut self, raw: &[u8]) -> Result<()> {
-        if self.closed {
-            return Err(Error::ConnectionClosed);
+        if let Some(err) = self.closed_error() {
+            return Err(err);
         }
         let framed = encode_md_frame(raw)?;
         if let Err(err) = self.stream.write_all(&framed).await {
@@ -1231,15 +1289,20 @@ mod tests {
     }
 
     #[allow(clippy::unwrap_used)]
-    fn encode_test_logon_ack() -> Vec<u8> {
+    fn encode_test_logon_ack_with_hb(heartbeat_ms: u32) -> Vec<u8> {
         let mut w = SbeWriter::with_header(app_header(37, 2));
         w.write_u32(1);
         w.write_u32(4);
-        w.write_u32(5_000);
+        w.write_u32(heartbeat_ms);
         w.write_u32(128);
         w.write_u32(6);
         w.write_dec128(Dec128::from_parts(1, 3));
         w.into_bytes()
+    }
+
+    #[allow(clippy::unwrap_used)]
+    fn encode_test_logon_ack() -> Vec<u8> {
+        encode_test_logon_ack_with_hb(5_000)
     }
 
     #[allow(clippy::unwrap_used)]
@@ -1398,6 +1461,109 @@ mod tests {
         let unsub_err = client.unsubscribe(2, SbeScope::All, &[]).await.unwrap_err();
         assert!(matches!(unsub_err, Error::ConnectionClosed));
 
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn md_silent_network_cut_returns_heartbeat_timeout_on_read_and_send() {
+        use std::sync::Arc;
+        use tokio::net::TcpListener;
+        use tokio::sync::Notify;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hold_open = Arc::new(Notify::new());
+        let server_hold = Arc::clone(&hold_open);
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut srv_buf = BytesMut::with_capacity(256);
+            let _ = read_md_frame(&mut sock, &mut srv_buf).await.unwrap();
+
+            let ack_frame = encode_md_frame(&encode_test_logon_ack_with_hb(50)).unwrap();
+            sock.write_all(&ack_frame).await.unwrap();
+            sock.flush().await.unwrap();
+
+            // Stay silent while keeping the TCP connection open.
+            server_hold.notified().await;
+            drop(sock);
+        });
+
+        let stream = TcpStream::connect(addr).await.unwrap();
+        let mut client = SbeMdClient::connect_stream(stream, "tok.test")
+            .await
+            .unwrap();
+        assert_eq!(client.liveness_timeout(), Duration::from_millis(150));
+
+        let read_err = tokio::time::timeout(Duration::from_secs(1), client.next_message())
+            .await
+            .expect("pending SBE-MD read must return within liveness limit")
+            .unwrap_err();
+        assert!(
+            matches!(read_err, Error::HeartbeatTimeout { limit_ms: 150 }),
+            "expected HeartbeatTimeout(150), got {read_err:?}"
+        );
+
+        let send_err = client.subscribe(1, SbeScope::All, &[]).await.unwrap_err();
+        assert!(
+            matches!(send_err, Error::HeartbeatTimeout { limit_ms: 150 }),
+            "expected HeartbeatTimeout(150) on subscribe, got {send_err:?}"
+        );
+
+        hold_open.notify_one();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn md_quiet_healthy_session_with_heartbeats_stays_alive() {
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut srv_buf = BytesMut::with_capacity(256);
+            let _ = read_md_frame(&mut sock, &mut srv_buf).await.unwrap();
+
+            let ack_frame = encode_md_frame(&encode_test_logon_ack_with_hb(50)).unwrap();
+            sock.write_all(&ack_frame).await.unwrap();
+            sock.flush().await.unwrap();
+
+            // Send 5 heartbeats every 50ms (~250ms > 4 intervals and > 150ms limit).
+            for seq in 1u64..=5 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                let hb = encode_md_frame(&encode_test_heartbeat(seq, seq * 10)).unwrap();
+                sock.write_all(&hb).await.unwrap();
+                sock.flush().await.unwrap();
+            }
+
+            // Confirm the client can still send Subscribe after >4 intervals.
+            let sub_raw = read_md_frame(&mut sock, &mut srv_buf).await.unwrap();
+            assert!(matches!(
+                decode_md_message(&sub_raw).unwrap(),
+                SbeMdMessage::Subscribe { request_id: 9, .. }
+            ));
+        });
+
+        let stream = TcpStream::connect(addr).await.unwrap();
+        let mut client = SbeMdClient::connect_stream(stream, "tok.test")
+            .await
+            .unwrap();
+        assert_eq!(client.liveness_timeout(), Duration::from_millis(150));
+
+        for seq in 1u64..=5 {
+            let msg = client.next_message().await.unwrap();
+            assert_eq!(
+                msg,
+                SbeMdMessage::Heartbeat {
+                    feed_seq: seq,
+                    release_t: seq * 10,
+                }
+            );
+        }
+
+        client.subscribe(9, SbeScope::All, &[]).await.unwrap();
         server.await.unwrap();
     }
 }

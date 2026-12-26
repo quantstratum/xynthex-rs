@@ -39,9 +39,9 @@ pub use error::{Error, Result};
 pub use trading::{
     CancelAllResult, CancelFailure, CloseAllPlan, CloseAllResult, CloseOptions, CloseOrderFailure,
     CloseOrderTicket, ClosePositionPlan, ClosePositionResult, CloseSkipReason, InstrumentLimits,
-    OpenOrderRef, PlaceAgainGroupResult, PlacedTrigger, PositionInput, RejectedTriggerLeg,
-    ReplaceTriggersResult, RestTrading, SkippedPosition, SubmittedCloseOrder, TpSlRequest,
-    TpSlResult, TriggerCancelFailure, TriggerTicket, WsTrading, build_tp_sl_tickets,
+    OpenOrderRef, PlaceAgainGroupResult, PlacedTrigger, PositionInput, ReadRetryConfig,
+    RejectedTriggerLeg, ReplaceTriggersResult, RestTrading, SkippedPosition, SubmittedCloseOrder,
+    TpSlRequest, TpSlResult, TriggerCancelFailure, TriggerTicket, WsTrading, build_tp_sl_tickets,
     plan_close_all, plan_close_position,
 };
 pub use types::{
