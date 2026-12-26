@@ -3,7 +3,7 @@
 [![License](https://img.shields.io/badge/license-MIT-blue)](./LICENSE)
 [![Crates.io](https://img.shields.io/crates/v/xynthex-rs)](https://crates.io/crates/xynthex-rs)
 [![Release](https://img.shields.io/github/v/release/quantstratum/xynthex-rs)](https://github.com/quantstratum/xynthex-rs/releases)
-[![Xynthex Server](https://img.shields.io/badge/xynthex%20server-v1.2.60-purple)](https://github.com/quantstratum/xynthex/releases/tag/v1.2.60)
+[![Xynthex Server](https://img.shields.io/badge/xynthex%20server-v1.2.61-purple)](https://github.com/quantstratum/xynthex/releases/tag/v1.2.61)
 [![Rust](https://img.shields.io/badge/rust-1.100.1%2B-orange.svg)](./rust-toolchain.toml)
 [![Stars](https://img.shields.io/github/stars/quantstratum/xynthex-rs.svg)](https://github.com/quantstratum/xynthex-rs/stargazers)
 [![Issues](https://img.shields.io/github/issues/quantstratum/xynthex-rs.svg)](https://github.com/quantstratum/xynthex-rs/issues)
@@ -23,7 +23,7 @@ The target Xynthex server version is pinned in [`XYNTHEX_VERSION`](./XYNTHEX_VER
 
 | `xynthex-rs` | Xynthex Server | OpenAPI | SBE Schema | FIX 4.4 |
 |---|---|---|---|---|
-| `0.7.x` | `1.2.60` | `1.2.60` (24 trading + 11 auth paths) | `22617` v4 / FIXP `2748` v0 | `FIX.4.4` + `q`/`r`/`20021` |
+| `0.7.x` | `1.2.61` | `1.2.61` (24 trading + 11 auth paths) | `22617` v4 / FIXP `2748` v0 | `FIX.4.4` + `q`/`r`/`20021` |
 | `0.6.x` | `1.2.37` | `1.2.37` (24 paths) | `22617` v4 / FIXP `2748` v0 | `FIX.4.4` + `q`/`r`/`20021` |
 | `0.5.x` | `1.2.20` | `1.2.20` (24 paths) | `22617` v4 / FIXP `2748` v0 | `FIX.4.4` + `q`/`r`/`20021` |
 | `0.4.x` | `1.2.12` | `1.2.12` (24 paths) | `22617` v4 / FIXP `2748` v0 | `FIX.4.4` + `q`/`r`/`20021` |
@@ -123,7 +123,7 @@ Or add `xynthex-rs` directly to your `Cargo.toml`:
 ```toml
 [dependencies]
 xynthex-rs = "0.7"
-tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
 ```
 
 ## Account Authentication & Web-to-Client Parity
@@ -179,28 +179,38 @@ async fn main() -> xynthex_rs::Result<()> {
     )
     .await?;
 
-    // Trade immediately using the pre-configured RestClient or ClientConfig
-    let _account = session.rest.account().await?;
+    // Run account and trading calls inside an async block so logout runs even on error.
+    let outcome: xynthex_rs::Result<()> = async {
+        // Trade immediately using the pre-configured RestClient or ClientConfig.
+        // Note: `account.collateral` is `Option<CollateralTotals>` and may be `None`
+        // until the exchange releases the first collateral view for a new account.
+        let account = session.rest.account().await?;
+        let _cash = account.collateral.map(|c| c.cash);
 
-    // Manage the same account headlessly using the account-scoped API key
-    let auth_by_key = AuthClient::with_api_key(DEFAULT_REST_ORIGIN, &session.api_key.token)?;
-    let _me = auth_by_key.me().await?;
-    let _dep = auth_by_key
-        .deposit(&DepositBody { cash: Some(1_000_000_000), base: None })
-        .await?;
-    let extra = auth_by_key
-        .create_api_key(&CreateApiKeyBody {
-            label: "trade-only".to_owned(),
-            role: None,
-            ttl_days: Some(1),
-            scopes: Some(vec![KeyScope::Trade]),
-        })
-        .await?;
-    let _keys = auth_by_key.list_api_keys().await?;
-    let _revoked = auth_by_key.revoke_api_key(&extra.key.id, false).await?;
+        // Manage the same account headlessly using the account-scoped API key
+        let auth_by_key = AuthClient::with_api_key(DEFAULT_REST_ORIGIN, &session.api_key.token)?;
+        let _me = auth_by_key.me().await?;
+        let _dep = auth_by_key
+            .deposit(&DepositBody { cash: Some(1_000_000_000), base: None })
+            .await?;
+        let extra = auth_by_key
+            .create_api_key(&CreateApiKeyBody {
+                label: "trade-only".to_owned(),
+                role: None,
+                ttl_days: Some(1),
+                scopes: Some(vec![KeyScope::Trade]),
+            })
+            .await?;
+        let _keys = auth_by_key.list_api_keys().await?;
+        let _revoked = auth_by_key.revoke_api_key(&extra.key.id, false).await?;
+        Ok(())
+    }
+    .await;
 
-    // Clean up: deletes the temporary guest account and revokes all of its keys
-    session.auth.logout().await?;
+    // Clean up: deletes the temporary guest account and revokes all of its keys.
+    let logout_result = session.auth.logout().await;
+    outcome?;
+    logout_result?;
     Ok(())
 }
 ```
@@ -226,10 +236,12 @@ async fn main() -> xynthex_rs::Result<()> {
     // Account summary (with previous_run and settled[].at_run_start), positions with Greeks,
     // order entry (by instrument ID or symbol), mass cancel, fills (optional run_id), and session
     let _account = client.account().await?;
-    let _positions = client
+    let positions = client
         .positions(&PositionsQuery { include_greeks: Some(true), limit: Some(50), ..PositionsQuery::default() })
         .await?;
-    let _position = client.position("1", Some(true)).await?;
+    if let Some(first) = positions.positions.first() {
+        let _position = client.position(&first.position_id, Some(true)).await?;
+    }
     let placed = client.place_order(&NewOrderBody {
         cl_ord_id: 1001, instrument: None, symbol: Some("XYZ-PERP".to_owned()),
         side: Side::Buy, qty: Lots(10), ord_type: OrderType::Limit,
@@ -289,7 +301,11 @@ async fn main() -> xynthex_rs::Result<()> {
 
 ### 3. FIX 4.4 (`FixClient`)
 
+Keeping a FIX 4.4 session alive is the application's responsibility. `FixClient` does not spawn a background heartbeat task. After calling `fix.logon(heartbeat_secs, cod)`, send `fix.heartbeat(None).await?` at least once every `heartbeat_secs` seconds (for example, on a timer every `heartbeat_secs / 2` seconds) and reply to any server `FixMsgType::TestRequest` with `fix.heartbeat(msg.get(112)).await?`. If the connection stays silent past the negotiated `HeartBtInt` tolerance, the server closes the session.
+
 ```rust,no_run
+use std::time::Duration;
+use tokio::time::{Instant, MissedTickBehavior, interval};
 use xynthex_rs::fix::{FixClient, FixMsgType};
 use xynthex_rs::types::{
     DEFAULT_FIX_PORT, DEFAULT_HOST, ExecInst, FixOrdType, Lots, MassCancelScope, Side, Tif,
@@ -297,10 +313,10 @@ use xynthex_rs::types::{
 
 #[tokio::main]
 async fn main() -> xynthex_rs::Result<()> {
+    let heart_bt_int: u16 = 30;
     let mut fix = FixClient::connect(DEFAULT_HOST, DEFAULT_FIX_PORT, 42, "your-api-token").await?;
-    fix.logon(30, Some(true)).await?; // HeartBtInt=30s, CancelOnDisconnect(20001)=Y
-    let logon_ack = fix.next_message().await?;
-    assert_eq!(logon_ack.msg_type, FixMsgType::Logon);
+    fix.logon(heart_bt_int, Some(true)).await?; // HeartBtInt=30s, CancelOnDisconnect(20001)=Y
+    let _logon_ack = fix.next_message().await?;
 
     fix.security_list_request("sec-req-1", Some(1)).await?;
     fix.new_order_single(
@@ -311,7 +327,27 @@ async fn main() -> xynthex_rs::Result<()> {
     fix.cancel_order(1003, 1002, None, Some("XYZ-USDC"), Some(1), Side::Buy, Some(Lots(12))).await?;
     fix.mass_cancel_request(1004, MassCancelScope::Instrument, Some("XYZ-USDC"), Some(1), None).await?;
 
-    let _exec_report = fix.next_message().await?;
+    // Keep the session alive by sending Heartbeat (0) within HeartBtInt
+    // and echoing TestReqID (112) on any server TestRequest (1).
+    let mut hb = interval(Duration::from_secs((u64::from(heart_bt_int) / 2).max(1)));
+    hb.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    hb.tick().await; // consume the immediate first tick
+    let deadline = Instant::now() + Duration::from_secs(u64::from(heart_bt_int) * 2 + 5);
+
+    while Instant::now() < deadline {
+        tokio::select! {
+            _ = hb.tick() => {
+                fix.heartbeat(None).await?;
+            }
+            msg = fix.next_message() => {
+                let msg = msg?;
+                if msg.msg_type == FixMsgType::TestRequest {
+                    fix.heartbeat(msg.get(112)).await?;
+                }
+            }
+        }
+    }
+
     fix.logout(Some("normal shutdown")).await?;
     Ok(())
 }
@@ -342,7 +378,11 @@ async fn main() -> xynthex_rs::Result<()> {
 
 ### 5. SBE Order Entry / FIXP (`SbeOeClient`)
 
+Keeping an SBE Order Entry (FIXP) session alive is the application's responsibility. `SbeOeClient` does not spawn a background keepalive task. After `SbeOeClient::connect(...)` establishes the session, read the negotiated interval with `oe.keepalive_ms()` and call `oe.send_sequence_heartbeat().await?` before that interval elapses (for example, every `keepalive_ms / 2`). If no message or FIXP `Sequence (8)` heartbeat is sent within the keepalive window, the server terminates the session with `keepalive interval lapsed`.
+
 ```rust,no_run
+use std::time::Duration;
+use tokio::time::{Instant, MissedTickBehavior, interval};
 use xynthex_rs::sbe::oe::{SbeOeClient, SbeOeInbound, SbePlaceTrigger};
 use xynthex_rs::types::{
     CodMode, DEFAULT_HOST, DEFAULT_SBE_OE_PORT, ExecInst, Lots, MassCancelScope, MassCancelSide,
@@ -353,7 +393,7 @@ use xynthex_rs::types::{
 async fn main() -> xynthex_rs::Result<()> {
     // TLS connect + FIXP Negotiate -> Establish with Credentials (100)
     let mut oe = SbeOeClient::connect(
-        DEFAULT_HOST, DEFAULT_SBE_OE_PORT, 42, "your-api-token", CodMode::On, 1_000,
+        DEFAULT_HOST, DEFAULT_SBE_OE_PORT, 42, "your-api-token", CodMode::On, 5_000,
     ).await?;
 
     oe.new_order(
@@ -370,11 +410,28 @@ async fn main() -> xynthex_rs::Result<()> {
     }).await?;
     oe.cancel_trigger(2001).await?;
 
-    match oe.next_message().await? {
-        SbeOeInbound::App(msg) => { let _ = msg; }
-        SbeOeInbound::Fixp(session_msg) => { let _ = session_msg; }
+    // Keep the session alive by sending FIXP Sequence (8) heartbeats
+    // faster than the negotiated keepalive interval.
+    let keepalive_ms = u64::from(oe.keepalive_ms());
+    let mut hb = interval(Duration::from_millis((keepalive_ms / 2).max(1)));
+    hb.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    hb.tick().await; // consume the immediate first tick
+    let deadline = Instant::now() + Duration::from_millis(keepalive_ms * 2 + 1_000);
+
+    while Instant::now() < deadline {
+        tokio::select! {
+            _ = hb.tick() => {
+                oe.send_sequence_heartbeat().await?;
+            }
+            inbound = oe.next_message() => {
+                match inbound? {
+                    SbeOeInbound::App(msg) => { let _ = msg; }
+                    SbeOeInbound::Fixp(session_msg) => { let _ = session_msg; }
+                }
+            }
+        }
     }
-    oe.send_sequence_heartbeat().await?;
+
     oe.terminate("normal shutdown").await?;
     Ok(())
 }
