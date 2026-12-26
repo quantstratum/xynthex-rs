@@ -9,6 +9,7 @@ use std::time::Duration;
 use bytes::{Buf, BytesMut};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio::time::Instant;
 use tokio_rustls::client::TlsStream;
 
 use crate::error::{Error, Result};
@@ -16,7 +17,7 @@ use crate::sbe::codec::{
     MD_MAX_FRAME, MD_PREFIX_LEN, SBE_HEADER_LEN, SCHEMA_ID_APP, SCHEMA_VERSION_APP, SbeHeader,
     SbeReader, SbeWriter, encode_md_frame,
 };
-use crate::types::{Dec128, Lots, Ticks, connect_tls};
+use crate::types::{Dec128, Lots, Ticks, connect_tls, read_frame_with_liveness};
 
 /// SBE Market Data subscription scope (`Subscribe.scope` / `Unsubscribe.scope`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -934,6 +935,7 @@ pub struct SbeMdClient<S = TlsStream<TcpStream>> {
     read_buf: BytesMut,
     logon_ack: MdLogonAck,
     liveness_timeout: Duration,
+    last_rx: Instant,
     heartbeat_timeout_ms: Option<u64>,
     closed: bool,
 }
@@ -1004,6 +1006,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SbeMdClient<S> {
                 read_buf,
                 logon_ack: ack,
                 liveness_timeout: md_liveness_timeout(ack.heartbeat_ms),
+                last_rx: Instant::now(),
                 heartbeat_timeout_ms: None,
                 closed: false,
             }),
@@ -1054,9 +1057,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SbeMdClient<S> {
 
     /// Reads and decodes the next SBE Market Data message from the stream.
     ///
-    /// Partial header and payload bytes are buffered internally across calls, so
-    /// cancelling this future (for example via `tokio::time::timeout`) does not
-    /// lose bytes or desynchronize the session.
+    /// Partial header and payload bytes and the last receive timestamp are
+    /// tracked internally across calls, so cancelling this future (for example
+    /// via `tokio::select!` or `tokio::time::timeout`) neither loses bytes nor
+    /// resets the liveness window.
     ///
     /// Enforces the negotiated liveness limit (`3 * logon_ack.heartbeat_ms`). If
     /// nothing arrives within that window, marks the session closed and returns
@@ -1071,30 +1075,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SbeMdClient<S> {
         if let Some(err) = self.closed_error() {
             return Err(err);
         }
-        let limit = self.liveness_timeout;
-        let payload =
-            match tokio::time::timeout(limit, read_md_frame(&mut self.stream, &mut self.read_buf))
-                .await
-            {
-                Ok(Ok(payload)) => payload,
-                Ok(Err(Error::ConnectionClosed)) => {
-                    self.closed = true;
-                    return Err(Error::ConnectionClosed);
-                }
-                Ok(Err(Error::Io(err))) => {
-                    if err.kind() != std::io::ErrorKind::TimedOut {
-                        self.closed = true;
-                    }
-                    return Err(Error::Io(err));
-                }
-                Ok(Err(err)) => return Err(err),
-                Err(_) => {
-                    let limit_ms = u64::try_from(limit.as_millis()).unwrap_or(u64::MAX);
-                    self.closed = true;
-                    self.heartbeat_timeout_ms = Some(limit_ms);
-                    return Err(Error::HeartbeatTimeout { limit_ms });
-                }
-            };
+        let payload = read_frame_with_liveness(
+            &mut self.stream,
+            &mut self.read_buf,
+            &mut self.last_rx,
+            self.liveness_timeout,
+            &mut self.heartbeat_timeout_ms,
+            &mut self.closed,
+            try_extract_md_frame,
+        )
+        .await?;
         decode_md_message(&payload)
     }
 
@@ -1564,6 +1554,135 @@ mod tests {
         }
 
         client.subscribe(9, SbeScope::All, &[]).await.unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn md_select_timer_loop_detects_silent_cut() {
+        use std::sync::Arc;
+        use tokio::net::TcpListener;
+        use tokio::sync::Notify;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hold_open = Arc::new(Notify::new());
+        let server_hold = Arc::clone(&hold_open);
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut srv_buf = BytesMut::with_capacity(256);
+            let _ = read_md_frame(&mut sock, &mut srv_buf).await.unwrap();
+
+            let ack_frame = encode_md_frame(&encode_test_logon_ack_with_hb(40)).unwrap();
+            sock.write_all(&ack_frame).await.unwrap();
+            sock.flush().await.unwrap();
+
+            // Stay silent while keeping the TCP connection open.
+            server_hold.notified().await;
+            drop(sock);
+        });
+
+        let stream = TcpStream::connect(addr).await.unwrap();
+        let mut client = SbeMdClient::connect_stream(stream, "tok.test")
+            .await
+            .unwrap();
+        assert_eq!(client.liveness_timeout(), Duration::from_millis(120));
+
+        let limit = Duration::from_millis(120);
+        let tick_interval = Duration::from_millis(40);
+        let start = Instant::now();
+        let mut tick_timer = tokio::time::interval(tick_interval);
+        tick_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        tick_timer.tick().await;
+
+        let mut ticks = 0u32;
+        let read_err = tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                tokio::select! {
+                    _ = tick_timer.tick() => {
+                        ticks += 1;
+                    }
+                    res = client.next_message() => {
+                        break res.unwrap_err();
+                    }
+                }
+            }
+        })
+        .await
+        .expect("select loop must detect silent cut instead of resetting timeout");
+
+        let elapsed = start.elapsed();
+        assert!(
+            matches!(read_err, Error::HeartbeatTimeout { limit_ms: 120 }),
+            "expected HeartbeatTimeout(120), got {read_err:?}"
+        );
+        assert!(
+            ticks >= 2,
+            "expected at least 2 timer ticks cancelling next_message, got {ticks}"
+        );
+        assert!(
+            elapsed <= limit + tick_interval + Duration::from_millis(80),
+            "expected detection near limit ({limit:?} + {tick_interval:?}), took {elapsed:?}"
+        );
+
+        let send_err = client.subscribe(1, SbeScope::All, &[]).await.unwrap_err();
+        assert!(
+            matches!(send_err, Error::HeartbeatTimeout { limit_ms: 120 }),
+            "expected HeartbeatTimeout(120) on subsequent subscribe, got {send_err:?}"
+        );
+
+        hold_open.notify_one();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn md_application_pause_longer_than_limit_does_not_close_live_session() {
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut srv_buf = BytesMut::with_capacity(256);
+            let _ = read_md_frame(&mut sock, &mut srv_buf).await.unwrap();
+
+            let ack_frame = encode_md_frame(&encode_test_logon_ack_with_hb(40)).unwrap();
+            sock.write_all(&ack_frame).await.unwrap();
+            sock.flush().await.unwrap();
+
+            // Keep sending heartbeats while the client pauses reading for > limit.
+            for seq in 1u64..=7 {
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                let hb = encode_md_frame(&encode_test_heartbeat(seq, seq * 10)).unwrap();
+                sock.write_all(&hb).await.unwrap();
+                sock.flush().await.unwrap();
+            }
+
+            // Confirm the client can still send Subscribe after the pause.
+            let sub_raw = read_md_frame(&mut sock, &mut srv_buf).await.unwrap();
+            assert!(matches!(
+                decode_md_message(&sub_raw).unwrap(),
+                SbeMdMessage::Subscribe {
+                    request_id: 4003,
+                    ..
+                }
+            ));
+        });
+
+        let stream = TcpStream::connect(addr).await.unwrap();
+        let mut client = SbeMdClient::connect_stream(stream, "tok.test")
+            .await
+            .unwrap();
+        assert_eq!(client.liveness_timeout(), Duration::from_millis(120));
+
+        // Pause reading longer than the 120ms liveness limit while server stays live.
+        tokio::time::sleep(Duration::from_millis(220)).await;
+
+        let msg = client.next_message().await.unwrap();
+        assert!(matches!(msg, SbeMdMessage::Heartbeat { .. }));
+
+        client.subscribe(4003, SbeScope::All, &[]).await.unwrap();
         server.await.unwrap();
     }
 }
