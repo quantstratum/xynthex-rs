@@ -318,14 +318,39 @@ async fn main() -> xynthex_rs::Result<()> {
     fix.logon(heart_bt_int, Some(true)).await?; // HeartBtInt=30s, CancelOnDisconnect(20001)=Y
     let _logon_ack = fix.next_message().await?;
 
+    // Send only Symbol (55) without a hardcoded SecurityID (48), or match both
+    // from the SecurityList (35=y) reply so instrument IDs never conflict across runs.
     fix.security_list_request("sec-req-1", Some(1)).await?;
     fix.new_order_single(
-        1001, Some("XYZ-USDC"), Some(1), Side::Buy, Lots(10), FixOrdType::Limit,
+        1001, Some("XYZ-USDC"), None, Side::Buy, Lots(10), FixOrdType::Limit,
         Some("100.00"), None, Some(Tif::Gtc), ExecInst::POST_ONLY, None, None,
     ).await?;
-    fix.replace_order(1002, 1001, None, Some("XYZ-USDC"), Some(1), Side::Buy, Lots(12), "100.50").await?;
-    fix.cancel_order(1003, 1002, None, Some("XYZ-USDC"), Some(1), Side::Buy, Some(Lots(12))).await?;
-    fix.mass_cancel_request(1004, MassCancelScope::Instrument, Some("XYZ-USDC"), Some(1), None).await?;
+
+    // Wait for the ExecutionReport (35=8) confirming the order before continuing.
+    loop {
+        let msg = fix.next_message().await?;
+        match msg.msg_type {
+            FixMsgType::TestRequest => {
+                fix.heartbeat(msg.get(112)).await?;
+            }
+            FixMsgType::ExecutionReport if msg.get(11) == Some("1001") => {
+                let ord_status = msg.get(39).unwrap_or("?");
+                if ord_status == "8" {
+                    let text = msg.get(58).unwrap_or("rejected");
+                    return Err(xynthex_rs::Error::FixProtocol(format!(
+                        "order 1001 rejected: {text}"
+                    )));
+                }
+                println!("order 1001 accepted, ordStatus={ord_status}");
+                break;
+            }
+            _ => {}
+        }
+    }
+
+    fix.replace_order(1002, 1001, None, Some("XYZ-USDC"), None, Side::Buy, Lots(12), "100.50").await?;
+    fix.cancel_order(1003, 1002, None, Some("XYZ-USDC"), None, Side::Buy, Some(Lots(12))).await?;
+    fix.mass_cancel_request(1004, MassCancelScope::Instrument, Some("XYZ-USDC"), None, None).await?;
 
     // Keep the session alive by sending Heartbeat (0) within HeartBtInt
     // and echoing TestReqID (112) on any server TestRequest (1).
