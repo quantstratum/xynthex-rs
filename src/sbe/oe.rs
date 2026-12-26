@@ -7,7 +7,8 @@
 use std::fmt;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use bytes::{Buf, BytesMut};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_rustls::client::TlsStream;
 
@@ -1080,14 +1081,15 @@ const fn app_header(block_length: u16, template_id: u16) -> SbeHeader {
 }
 
 /// Async SBE Order Entry client over FIXP + SOFH + TLS (`xynthex.quantstratum.com:9879`).
-pub struct SbeOeClient {
-    stream: TlsStream<TcpStream>,
+pub struct SbeOeClient<S = TlsStream<TcpStream>> {
+    stream: S,
+    read_buf: BytesMut,
     session_id: [u8; 16],
     next_seq_no: u64,
     keepalive_ms: u32,
 }
 
-impl fmt::Debug for SbeOeClient {
+impl<S> fmt::Debug for SbeOeClient<S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SbeOeClient")
             .field("session_id", &self.session_id)
@@ -1097,7 +1099,7 @@ impl fmt::Debug for SbeOeClient {
     }
 }
 
-impl SbeOeClient {
+impl SbeOeClient<TlsStream<TcpStream>> {
     /// Connects over TLS to `host:port`, executes the full FIXP `Negotiate -> Establish`
     /// handshake using embedded SBE `Credentials (100)`, and returns an established client.
     ///
@@ -1113,10 +1115,37 @@ impl SbeOeClient {
         cod: CodMode,
         keepalive_ms: u32,
     ) -> Result<Self> {
-        let mut stream = connect_tls(host, port).await?;
+        let stream = connect_tls(host, port).await?;
+        Self::connect_stream(stream, account_id, token, cod, keepalive_ms).await
+    }
+}
+
+impl<S> SbeOeClient<S> {
+    /// Returns the 16-byte FIXP session UUID.
+    #[must_use]
+    pub const fn session_id(&self) -> [u8; 16] {
+        self.session_id
+    }
+
+    /// Returns the negotiated server keepalive interval in milliseconds.
+    #[must_use]
+    pub const fn keepalive_ms(&self) -> u32 {
+        self.keepalive_ms
+    }
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> SbeOeClient<S> {
+    async fn connect_stream(
+        mut stream: S,
+        account_id: u32,
+        token: &str,
+        cod: CodMode,
+        keepalive_ms: u32,
+    ) -> Result<Self> {
         let now_ns = unix_nanos_now();
         let session_id = derive_session_id(account_id, now_ns);
         let creds = encode_credentials(account_id, cod, token)?;
+        let mut read_buf = BytesMut::with_capacity(SOFH_MAX_FRAME);
 
         // 1. FIXP Negotiate
         let negotiate = FixpMessage::Negotiate {
@@ -1127,7 +1156,7 @@ impl SbeOeClient {
         };
         send_sofh(&mut stream, &negotiate.encode()?).await?;
 
-        let neg_reply = read_sofh(&mut stream).await?;
+        let neg_reply = read_sofh(&mut stream, &mut read_buf).await?;
         match FixpMessage::decode(&neg_reply)? {
             FixpMessage::NegotiationResponse { .. } => {}
             FixpMessage::NegotiationReject { code, reason, .. } => {
@@ -1150,12 +1179,13 @@ impl SbeOeClient {
         };
         send_sofh(&mut stream, &establish.encode()?).await?;
 
-        let est_reply = read_sofh(&mut stream).await?;
+        let est_reply = read_sofh(&mut stream, &mut read_buf).await?;
         match FixpMessage::decode(&est_reply)? {
             FixpMessage::EstablishmentAck {
                 keepalive_interval, ..
             } => Ok(Self {
                 stream,
+                read_buf,
                 session_id,
                 next_seq_no: 1,
                 keepalive_ms: keepalive_interval,
@@ -1167,18 +1197,6 @@ impl SbeOeClient {
                 "expected EstablishmentAck, got {other:?}"
             ))),
         }
-    }
-
-    /// Returns the 16-byte FIXP session UUID.
-    #[must_use]
-    pub const fn session_id(&self) -> [u8; 16] {
-        self.session_id
-    }
-
-    /// Returns the negotiated server keepalive interval in milliseconds.
-    #[must_use]
-    pub const fn keepalive_ms(&self) -> u32 {
-        self.keepalive_ms
     }
 
     /// Sends a `NewOrder (101)` message wrapped in SOFH.
@@ -1310,11 +1328,15 @@ impl SbeOeClient {
 
     /// Reads and decodes the next SOFH-framed FIXP or SBE-OE message.
     ///
+    /// Partial header and payload bytes are buffered internally across calls, so
+    /// cancelling this future (for example via `tokio::time::timeout`) does not
+    /// lose bytes or desynchronize the session.
+    ///
     /// # Errors
     ///
     /// Returns [`Error::ConnectionClosed`], [`Error::Io`], or [`Error::SbeCodec`].
     pub async fn next_message(&mut self) -> Result<SbeOeInbound> {
-        let payload = read_sofh(&mut self.stream).await?;
+        let payload = read_sofh(&mut self.stream, &mut self.read_buf).await?;
         decode_oe_inbound(&payload)
     }
 
@@ -1329,25 +1351,29 @@ impl SbeOeClient {
     }
 }
 
-async fn send_sofh(stream: &mut TlsStream<TcpStream>, payload: &[u8]) -> Result<()> {
+async fn send_sofh<S: AsyncWrite + Unpin>(stream: &mut S, payload: &[u8]) -> Result<()> {
     let framed = encode_sofh(payload)?;
     stream.write_all(&framed).await?;
     stream.flush().await?;
     Ok(())
 }
 
-async fn read_sofh(stream: &mut TlsStream<TcpStream>) -> Result<Vec<u8>> {
-    let mut hdr = [0u8; SOFH_HEADER_LEN];
-    match stream.read_exact(&mut hdr).await {
-        Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
-            return Err(Error::ConnectionClosed);
-        }
-        Err(e) => return Err(Error::Io(e)),
-    }
-    let total = usize::try_from(u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]))
+fn try_extract_sofh_frame(buf: &mut BytesMut) -> Result<Option<Vec<u8>>> {
+    let Some(hdr) = buf.get(..SOFH_HEADER_LEN) else {
+        return Ok(None);
+    };
+    let len_arr: [u8; 4] = hdr
+        .get(0..4)
+        .and_then(|s| s.try_into().ok())
+        .ok_or_else(|| Error::SbeCodec("invalid sofh length bytes".to_owned()))?;
+    let enc_arr: [u8; 2] = hdr
+        .get(4..6)
+        .and_then(|s| s.try_into().ok())
+        .ok_or_else(|| Error::SbeCodec("invalid sofh encoding bytes".to_owned()))?;
+
+    let total = usize::try_from(u32::from_be_bytes(len_arr))
         .map_err(|_| Error::Overflow("sofh total len"))?;
-    let encoding = u16::from_be_bytes([hdr[4], hdr[5]]);
+    let encoding = u16::from_be_bytes(enc_arr);
     if encoding != SOFH_ENCODING_SBE_LE {
         return Err(Error::SbeCodec(format!(
             "unexpected sofh encoding 0x{encoding:04X}"
@@ -1356,14 +1382,29 @@ async fn read_sofh(stream: &mut TlsStream<TcpStream>) -> Result<Vec<u8>> {
     if !(SOFH_HEADER_LEN..=SOFH_MAX_FRAME).contains(&total) {
         return Err(Error::SbeCodec(format!("invalid sofh length {total}")));
     }
+    if buf.len() < total {
+        return Ok(None);
+    }
     let payload_len = total
         .checked_sub(SOFH_HEADER_LEN)
         .ok_or(Error::Overflow("sofh payload len"))?;
-    let mut payload = vec![0u8; payload_len];
-    match stream.read_exact(&mut payload).await {
-        Ok(_) => Ok(payload),
-        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Err(Error::ConnectionClosed),
-        Err(e) => Err(Error::Io(e)),
+    buf.advance(SOFH_HEADER_LEN);
+    let payload = buf.split_to(payload_len);
+    Ok(Some(payload.to_vec()))
+}
+
+async fn read_sofh<S: AsyncRead + Unpin>(
+    stream: &mut S,
+    read_buf: &mut BytesMut,
+) -> Result<Vec<u8>> {
+    loop {
+        if let Some(payload) = try_extract_sofh_frame(read_buf)? {
+            return Ok(payload);
+        }
+        let n = stream.read_buf(read_buf).await?;
+        if n == 0 {
+            return Err(Error::ConnectionClosed);
+        }
     }
 }
 
@@ -1717,5 +1758,141 @@ mod tests {
             }
             other => panic!("expected Fill, got {other:?}"),
         }
+    }
+
+    fn encode_test_session_info() -> Vec<u8> {
+        let mut w = SbeWriter::with_header(app_header(30, 110));
+        w.write_u32(5);
+        w.write_u32(42);
+        w.write_u8(1);
+        w.write_u32(6);
+        w.write_dec128(Dec128::from_parts(1, 3));
+        w.into_bytes()
+    }
+
+    fn encode_test_replay_complete(through: u64, latest: u64) -> Vec<u8> {
+        let mut w = SbeWriter::with_header(app_header(16, 120));
+        w.write_u64(through);
+        w.write_u64(latest);
+        w.into_bytes()
+    }
+
+    #[allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)]
+    async fn run_oe_split_timeout_scenario(split_at: usize) {
+        use std::sync::Arc;
+        use std::time::Duration;
+        use tokio::net::TcpListener;
+        use tokio::sync::Notify;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let frame1 = encode_sofh(&encode_test_session_info()).unwrap();
+        let frame2 = encode_sofh(&encode_test_replay_complete(10, 12)).unwrap();
+        let release_rest = Arc::new(Notify::new());
+        let server_release = Arc::clone(&release_rest);
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut srv_buf = BytesMut::with_capacity(512);
+
+            let neg_raw = read_sofh(&mut sock, &mut srv_buf).await.unwrap();
+            let (session_id, req_ts) = match FixpMessage::decode(&neg_raw).unwrap() {
+                FixpMessage::Negotiate {
+                    session_id,
+                    timestamp,
+                    ..
+                } => (session_id, timestamp),
+                other => panic!("expected Negotiate, got {other:?}"),
+            };
+            let neg_resp = FixpMessage::NegotiationResponse {
+                session_id,
+                request_timestamp: req_ts,
+                server_flow: FlowType::Idempotent.to_wire(),
+                credentials: Vec::new(),
+            };
+            send_sofh(&mut sock, &neg_resp.encode().unwrap())
+                .await
+                .unwrap();
+
+            let est_raw = read_sofh(&mut sock, &mut srv_buf).await.unwrap();
+            let (est_ts, keepalive) = match FixpMessage::decode(&est_raw).unwrap() {
+                FixpMessage::Establish {
+                    timestamp,
+                    keepalive_interval,
+                    ..
+                } => (timestamp, keepalive_interval),
+                other => panic!("expected Establish, got {other:?}"),
+            };
+            let est_ack = FixpMessage::EstablishmentAck {
+                session_id,
+                request_timestamp: est_ts,
+                keepalive_interval: keepalive,
+                next_seq_no: 1,
+            };
+            send_sofh(&mut sock, &est_ack.encode().unwrap())
+                .await
+                .unwrap();
+
+            sock.write_all(&frame1[..split_at]).await.unwrap();
+            sock.flush().await.unwrap();
+
+            server_release.notified().await;
+
+            sock.write_all(&frame1[split_at..]).await.unwrap();
+            sock.write_all(&frame2).await.unwrap();
+            sock.flush().await.unwrap();
+        });
+
+        let stream = TcpStream::connect(addr).await.unwrap();
+        let mut client = SbeOeClient::connect_stream(stream, 42, "tok.test", CodMode::On, 5_000)
+            .await
+            .unwrap();
+        assert_eq!(client.keepalive_ms(), 5_000);
+
+        let timed_out =
+            tokio::time::timeout(Duration::from_millis(40), client.next_message()).await;
+        assert!(timed_out.is_err(), "expected read timeout on partial frame");
+
+        release_rest.notify_one();
+
+        let msg1 = tokio::time::timeout(Duration::from_secs(2), client.next_message())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            msg1,
+            SbeOeInbound::App(SbeOeMessage::SessionInfo {
+                session: 5,
+                account: 42,
+                cod: 1,
+                cash_decimals: 6,
+                xyz_quantum: Dec128::from_parts(1, 3),
+            })
+        );
+
+        let msg2 = tokio::time::timeout(Duration::from_secs(2), client.next_message())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            msg2,
+            SbeOeInbound::App(SbeOeMessage::ReplayComplete {
+                through: 10,
+                latest: 12,
+            })
+        );
+
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn oe_client_resumes_after_timeout_mid_header() {
+        run_oe_split_timeout_scenario(3).await;
+    }
+
+    #[tokio::test]
+    async fn oe_client_resumes_after_timeout_mid_payload() {
+        run_oe_split_timeout_scenario(20).await;
     }
 }

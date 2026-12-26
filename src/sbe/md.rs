@@ -5,14 +5,15 @@
 
 use std::fmt;
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use bytes::{Buf, BytesMut};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_rustls::client::TlsStream;
 
 use crate::error::{Error, Result};
 use crate::sbe::codec::{
-    MD_MAX_FRAME, SBE_HEADER_LEN, SCHEMA_ID_APP, SCHEMA_VERSION_APP, SbeHeader, SbeReader,
-    SbeWriter, encode_md_frame,
+    MD_MAX_FRAME, MD_PREFIX_LEN, SBE_HEADER_LEN, SCHEMA_ID_APP, SCHEMA_VERSION_APP, SbeHeader,
+    SbeReader, SbeWriter, encode_md_frame,
 };
 use crate::types::{Dec128, Lots, Ticks, connect_tls};
 
@@ -913,12 +914,13 @@ const fn app_header(block_length: u16, template_id: u16) -> SbeHeader {
 }
 
 /// Async SBE Market Data client over TLS (`xynthex.quantstratum.com:9880`).
-pub struct SbeMdClient {
-    stream: TlsStream<TcpStream>,
+pub struct SbeMdClient<S = TlsStream<TcpStream>> {
+    stream: S,
+    read_buf: BytesMut,
     logon_ack: MdLogonAck,
 }
 
-impl fmt::Debug for SbeMdClient {
+impl<S> fmt::Debug for SbeMdClient<S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SbeMdClient")
             .field("logon_ack", &self.logon_ack)
@@ -926,7 +928,7 @@ impl fmt::Debug for SbeMdClient {
     }
 }
 
-impl SbeMdClient {
+impl SbeMdClient<TlsStream<TcpStream>> {
     /// Connects over TLS to `host:port`, sends `MdLogon (1)` with `token`, and waits
     /// for `MdLogonAck (2)`.
     ///
@@ -935,16 +937,32 @@ impl SbeMdClient {
     /// Returns [`Error::Io`], [`Error::Tls`], [`Error::SbeCodec`], [`Error::SbeMdReject`],
     /// or [`Error::ConnectionClosed`].
     pub async fn connect(host: &str, port: u16, token: &str) -> Result<Self> {
-        let mut stream = connect_tls(host, port).await?;
+        let stream = connect_tls(host, port).await?;
+        Self::connect_stream(stream, token).await
+    }
+}
+
+impl<S> SbeMdClient<S> {
+    /// Returns the [`MdLogonAck`] received during logon.
+    #[must_use]
+    pub const fn logon_ack(&self) -> MdLogonAck {
+        self.logon_ack
+    }
+}
+
+impl<S: AsyncRead + AsyncWrite + Unpin> SbeMdClient<S> {
+    async fn connect_stream(mut stream: S, token: &str) -> Result<Self> {
         let logon = encode_md_logon(token)?;
         let framed = encode_md_frame(&logon)?;
         stream.write_all(&framed).await?;
         stream.flush().await?;
 
-        let reply = read_md_frame(&mut stream).await?;
+        let mut read_buf = BytesMut::with_capacity(8192);
+        let reply = read_md_frame(&mut stream, &mut read_buf).await?;
         match decode_md_message(&reply)? {
             SbeMdMessage::MdLogonAck(ack) => Ok(Self {
                 stream,
+                read_buf,
                 logon_ack: ack,
             }),
             SbeMdMessage::MdLogonReject { reason } => Err(Error::SbeMdReject { reason }),
@@ -952,12 +970,6 @@ impl SbeMdClient {
                 "expected MdLogonAck after MdLogon, got {other:?}"
             ))),
         }
-    }
-
-    /// Returns the [`MdLogonAck`] received during logon.
-    #[must_use]
-    pub const fn logon_ack(&self) -> MdLogonAck {
-        self.logon_ack
     }
 
     /// Sends a `Subscribe (4)` frame.
@@ -996,38 +1008,58 @@ impl SbeMdClient {
         Ok(())
     }
 
-    /// Reads and decodes the next SBE Market Data message from the TLS stream.
+    /// Reads and decodes the next SBE Market Data message from the stream.
+    ///
+    /// Partial header and payload bytes are buffered internally across calls, so
+    /// cancelling this future (for example via `tokio::time::timeout`) does not
+    /// lose bytes or desynchronize the session.
     ///
     /// # Errors
     ///
     /// Returns [`Error::ConnectionClosed`], [`Error::Io`], or [`Error::SbeCodec`].
     pub async fn next_message(&mut self) -> Result<SbeMdMessage> {
-        let payload = read_md_frame(&mut self.stream).await?;
+        let payload = read_md_frame(&mut self.stream, &mut self.read_buf).await?;
         decode_md_message(&payload)
     }
 }
 
-async fn read_md_frame(stream: &mut TlsStream<TcpStream>) -> Result<Vec<u8>> {
-    let mut len_buf = [0u8; 4];
-    match stream.read_exact(&mut len_buf).await {
-        Ok(_) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
-            return Err(Error::ConnectionClosed);
-        }
-        Err(e) => return Err(Error::Io(e)),
-    }
-    let len = usize::try_from(u32::from_le_bytes(len_buf))
+fn try_extract_md_frame(buf: &mut BytesMut) -> Result<Option<Vec<u8>>> {
+    let Some(prefix) = buf.get(..MD_PREFIX_LEN) else {
+        return Ok(None);
+    };
+    let len_arr: [u8; 4] = prefix
+        .try_into()
+        .map_err(|_| Error::SbeCodec("invalid sbe-md prefix bytes".to_owned()))?;
+    let len = usize::try_from(u32::from_le_bytes(len_arr))
         .map_err(|_| Error::Overflow("sbe-md frame len"))?;
     if len > MD_MAX_FRAME {
         return Err(Error::SbeCodec(format!(
             "sbe-md frame length {len} exceeds max {MD_MAX_FRAME}"
         )));
     }
-    let mut payload = vec![0u8; len];
-    match stream.read_exact(&mut payload).await {
-        Ok(_) => Ok(payload),
-        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Err(Error::ConnectionClosed),
-        Err(e) => Err(Error::Io(e)),
+    let total = MD_PREFIX_LEN
+        .checked_add(len)
+        .ok_or(Error::Overflow("sbe-md total frame len"))?;
+    if buf.len() < total {
+        return Ok(None);
+    }
+    buf.advance(MD_PREFIX_LEN);
+    let payload = buf.split_to(len);
+    Ok(Some(payload.to_vec()))
+}
+
+async fn read_md_frame<S: AsyncRead + Unpin>(
+    stream: &mut S,
+    read_buf: &mut BytesMut,
+) -> Result<Vec<u8>> {
+    loop {
+        if let Some(payload) = try_extract_md_frame(read_buf)? {
+            return Ok(payload);
+        }
+        let n = stream.read_buf(read_buf).await?;
+        if n == 0 {
+            return Err(Error::ConnectionClosed);
+        }
     }
 }
 
@@ -1158,5 +1190,136 @@ mod tests {
             }
             other => panic!("expected RefSnapshot, got {other:?}"),
         }
+    }
+
+    #[allow(clippy::unwrap_used)]
+    fn encode_test_logon_ack() -> Vec<u8> {
+        let mut w = SbeWriter::with_header(app_header(37, 2));
+        w.write_u32(1);
+        w.write_u32(4);
+        w.write_u32(5_000);
+        w.write_u32(128);
+        w.write_u32(6);
+        w.write_dec128(Dec128::from_parts(1, 3));
+        w.into_bytes()
+    }
+
+    #[allow(clippy::unwrap_used)]
+    fn encode_test_trade(feed_seq: u64, trade_id: u64) -> Vec<u8> {
+        let mut w = SbeWriter::with_header(app_header(69, 12));
+        w.write_u64(feed_seq);
+        w.write_u64(201);
+        w.write_u32(7);
+        w.write_u64(56);
+        w.write_u64(300);
+        w.write_u64(trade_id);
+        w.write_ticks128(Ticks(12_350));
+        w.write_u64(5);
+        w.write_u8(1);
+        w.into_bytes()
+    }
+
+    #[allow(clippy::unwrap_used)]
+    fn encode_test_heartbeat(feed_seq: u64, release_t: u64) -> Vec<u8> {
+        let mut w = SbeWriter::with_header(app_header(16, 21));
+        w.write_u64(feed_seq);
+        w.write_u64(release_t);
+        w.into_bytes()
+    }
+
+    #[allow(clippy::unwrap_used, clippy::indexing_slicing)]
+    async fn run_md_split_timeout_scenario(split_at: usize) {
+        use std::sync::Arc;
+        use std::time::Duration;
+        use tokio::net::TcpListener;
+        use tokio::sync::Notify;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let frame1 = encode_md_frame(&encode_test_trade(101, 888)).unwrap();
+        let frame2 = encode_md_frame(&encode_test_heartbeat(102, 202)).unwrap();
+        let release_rest = Arc::new(Notify::new());
+        let server_release = Arc::clone(&release_rest);
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut srv_buf = BytesMut::with_capacity(256);
+            let logon_raw = read_md_frame(&mut sock, &mut srv_buf).await.unwrap();
+            assert_eq!(
+                decode_md_message(&logon_raw).unwrap(),
+                SbeMdMessage::MdLogon {
+                    token: "tok.test".to_owned(),
+                }
+            );
+
+            let ack_frame = encode_md_frame(&encode_test_logon_ack()).unwrap();
+            sock.write_all(&ack_frame).await.unwrap();
+            sock.flush().await.unwrap();
+
+            sock.write_all(&frame1[..split_at]).await.unwrap();
+            sock.flush().await.unwrap();
+
+            server_release.notified().await;
+
+            sock.write_all(&frame1[split_at..]).await.unwrap();
+            sock.write_all(&frame2).await.unwrap();
+            sock.flush().await.unwrap();
+        });
+
+        let stream = TcpStream::connect(addr).await.unwrap();
+        let mut client = SbeMdClient::connect_stream(stream, "tok.test")
+            .await
+            .unwrap();
+        assert_eq!(client.logon_ack().heartbeat_ms, 5_000);
+
+        let timed_out =
+            tokio::time::timeout(Duration::from_millis(40), client.next_message()).await;
+        assert!(timed_out.is_err(), "expected read timeout on partial frame");
+
+        release_rest.notify_one();
+
+        let msg1 = tokio::time::timeout(Duration::from_secs(2), client.next_message())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            msg1,
+            SbeMdMessage::Trade {
+                feed_seq: 101,
+                release_t: 201,
+                instrument: 7,
+                inst_seq: 56,
+                event_t: 300,
+                trade_id: 888,
+                price: Ticks(12_350),
+                qty: Lots(5),
+                taker_side: 1,
+            }
+        );
+
+        let msg2 = tokio::time::timeout(Duration::from_secs(2), client.next_message())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            msg2,
+            SbeMdMessage::Heartbeat {
+                feed_seq: 102,
+                release_t: 202,
+            }
+        );
+
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn md_client_resumes_after_timeout_mid_header() {
+        run_md_split_timeout_scenario(2).await;
+    }
+
+    #[tokio::test]
+    async fn md_client_resumes_after_timeout_mid_payload() {
+        run_md_split_timeout_scenario(20).await;
     }
 }
