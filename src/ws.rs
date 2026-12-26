@@ -6,7 +6,8 @@
 use std::collections::VecDeque;
 use std::fmt;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
 
 use futures_util::stream::SplitSink;
 use futures_util::{SinkExt, StreamExt};
@@ -29,6 +30,22 @@ pub const WS_PROTOCOL_VERSION: u32 = 1;
 /// Default maximum number of unread incoming WebSocket messages buffered by
 /// [`WsClient`] before closing the connection with [`Error::SlowConsumer`].
 pub const DEFAULT_WS_MAX_QUEUE: usize = 4096;
+
+/// Default WebSocket heartbeat interval in milliseconds used when `welcome.heartbeatMs`
+/// is absent or zero.
+pub const DEFAULT_WS_HEARTBEAT_MS: u64 = 5_000;
+
+const WS_LIVENESS_MULTIPLIER: u64 = 3;
+const WS_CLOSE_FLUSH_TIMEOUT: Duration = Duration::from_millis(100);
+
+fn ws_liveness_limit_ms(welcome: &Value) -> u64 {
+    let hb_ms = welcome
+        .get("heartbeatMs")
+        .and_then(Value::as_u64)
+        .filter(|&ms| ms > 0)
+        .unwrap_or(DEFAULT_WS_HEARTBEAT_MS);
+    hb_ms.saturating_mul(WS_LIVENESS_MULTIPLIER)
+}
 
 #[allow(clippy::trivially_copy_pass_by_ref)]
 const fn is_false(v: &bool) -> bool {
@@ -491,6 +508,7 @@ struct QueueState {
     items: VecDeque<Result<ServerMessage>>,
     closed: bool,
     slow_consumer: bool,
+    heartbeat_timeout_ms: Option<u64>,
 }
 
 async fn push_or_overflow(
@@ -545,7 +563,9 @@ pub struct WsClient {
     notify: Arc<Notify>,
     closed: Arc<AtomicBool>,
     slow_consumer: Arc<AtomicBool>,
+    heartbeat_timeout_ms: Arc<AtomicU64>,
     max_queue: usize,
+    liveness_limit_ms: u64,
     reader_task: Option<JoinHandle<()>>,
     welcome: Value,
 }
@@ -564,8 +584,13 @@ impl fmt::Debug for WsClient {
         f.debug_struct("WsClient")
             .field("welcome", &self.welcome)
             .field("max_queue", &self.max_queue)
+            .field("liveness_limit_ms", &self.liveness_limit_ms)
             .field("closed", &self.closed.load(Ordering::Acquire))
             .field("slow_consumer", &self.slow_consumer.load(Ordering::Acquire))
+            .field(
+                "heartbeat_timeout_ms",
+                &self.heartbeat_timeout_ms.load(Ordering::Acquire),
+            )
             .finish_non_exhaustive()
     }
 }
@@ -612,24 +637,54 @@ impl WsClient {
         let writer = Arc::new(Mutex::new(sink));
         let closed = Arc::new(AtomicBool::new(false));
         let slow_consumer = Arc::new(AtomicBool::new(false));
+        let heartbeat_timeout_ms = Arc::new(AtomicU64::new(0));
+        let default_liveness_ms = DEFAULT_WS_HEARTBEAT_MS.saturating_mul(WS_LIVENESS_MULTIPLIER);
         let queue = Arc::new(Mutex::new(QueueState {
             items: VecDeque::new(),
             closed: false,
             slow_consumer: false,
+            heartbeat_timeout_ms: None,
         }));
         let notify = Arc::new(Notify::new());
 
         let reader_writer = Arc::clone(&writer);
         let reader_closed = Arc::clone(&closed);
         let reader_slow_consumer = Arc::clone(&slow_consumer);
+        let reader_heartbeat_timeout_ms = Arc::clone(&heartbeat_timeout_ms);
         let reader_queue = Arc::clone(&queue);
         let reader_notify = Arc::clone(&notify);
         let reader_task = tokio::spawn(async move {
-            while let Some(item) = stream.next().await {
-                match item {
+            let mut liveness_limit_ms = default_liveness_ms;
+            loop {
+                let next_item = match tokio::time::timeout(
+                    Duration::from_millis(liveness_limit_ms),
+                    stream.next(),
+                )
+                .await
+                {
+                    Ok(Some(item)) => item,
+                    Ok(None) => break,
+                    Err(_) => {
+                        reader_heartbeat_timeout_ms.store(liveness_limit_ms, Ordering::Release);
+                        reader_closed.store(true, Ordering::Release);
+                        {
+                            let mut state = reader_queue.lock().await;
+                            state.heartbeat_timeout_ms = Some(liveness_limit_ms);
+                            state.closed = true;
+                        }
+                        reader_notify.notify_one();
+                        let mut w = reader_writer.lock().await;
+                        let _ = tokio::time::timeout(WS_CLOSE_FLUSH_TIMEOUT, w.close()).await;
+                        return;
+                    }
+                };
+                match next_item {
                     Ok(Message::Text(text)) => {
                         let parsed = serde_json::from_str::<ServerMessage>(text.as_str())
                             .map_err(Error::from);
+                        if let Ok(ServerMessage::Welcome(ref w)) = parsed {
+                            liveness_limit_ms = ws_liveness_limit_ms(w);
+                        }
                         if push_or_overflow(
                             &reader_queue,
                             &reader_notify,
@@ -715,7 +770,9 @@ impl WsClient {
             notify,
             closed,
             slow_consumer,
+            heartbeat_timeout_ms,
             max_queue,
+            liveness_limit_ms: default_liveness_ms,
             reader_task: Some(reader_task),
             welcome: Value::Null,
         };
@@ -728,6 +785,7 @@ impl WsClient {
 
         match client.next_message().await? {
             ServerMessage::Welcome(w) => {
+                client.liveness_limit_ms = ws_liveness_limit_ms(&w);
                 client.welcome = w;
                 Ok(client)
             }
@@ -755,17 +813,33 @@ impl WsClient {
         self.max_queue
     }
 
+    /// Returns the silent-cut liveness limit (`3 * welcome.heartbeatMs`, defaulting
+    /// to `15_000 ms` when `heartbeatMs` is absent or zero).
+    #[inline]
+    #[must_use]
+    pub const fn liveness_timeout(&self) -> Duration {
+        Duration::from_millis(self.liveness_limit_ms)
+    }
+
     fn closed_error(&self) -> Option<Error> {
         if self.slow_consumer.load(Ordering::Acquire) {
             return Some(Error::SlowConsumer {
                 limit: self.max_queue,
             });
         }
+        let hb_limit = self.heartbeat_timeout_ms.load(Ordering::Acquire);
+        if hb_limit > 0 {
+            return Some(Error::HeartbeatTimeout { limit_ms: hb_limit });
+        }
         if self.closed.load(Ordering::Acquire) {
             if self.slow_consumer.load(Ordering::Acquire) {
                 return Some(Error::SlowConsumer {
                     limit: self.max_queue,
                 });
+            }
+            let hb_limit = self.heartbeat_timeout_ms.load(Ordering::Acquire);
+            if hb_limit > 0 {
+                return Some(Error::HeartbeatTimeout { limit_ms: hb_limit });
             }
             return Some(Error::ConnectionClosed);
         }
@@ -777,6 +851,7 @@ impl WsClient {
     /// # Errors
     ///
     /// Returns [`Error::SlowConsumer`] if the unread queue previously overflowed,
+    /// [`Error::HeartbeatTimeout`] if the server went silent past the liveness limit,
     /// [`Error::ConnectionClosed`] if the connection has already closed,
     /// or [`Error::Json`] / [`Error::WebSocket`].
     pub async fn send_message(&mut self, msg: &ClientMessage) -> Result<()> {
@@ -793,6 +868,10 @@ impl WsClient {
                 return Err(Error::SlowConsumer {
                     limit: self.max_queue,
                 });
+            }
+            let hb_limit = self.heartbeat_timeout_ms.load(Ordering::Acquire);
+            if hb_limit > 0 {
+                return Err(Error::HeartbeatTimeout { limit_ms: hb_limit });
             }
             self.closed.store(true, Ordering::Release);
             return Err(err.into());
@@ -1036,8 +1115,9 @@ impl WsClient {
     /// # Errors
     ///
     /// Returns [`Error::SlowConsumer`] if the unread message queue exceeded the
-    /// configured limit, [`Error::ConnectionClosed`], [`Error::WebSocket`], or
-    /// [`Error::Json`].
+    /// configured limit, [`Error::HeartbeatTimeout`] if nothing arrived from the
+    /// server within `3 * welcome.heartbeatMs`, [`Error::ConnectionClosed`],
+    /// [`Error::WebSocket`], or [`Error::Json`].
     pub async fn next_message(&mut self) -> Result<ServerMessage> {
         loop {
             {
@@ -1046,6 +1126,9 @@ impl WsClient {
                     return Err(Error::SlowConsumer {
                         limit: self.max_queue,
                     });
+                }
+                if let Some(limit_ms) = state.heartbeat_timeout_ms {
+                    return Err(Error::HeartbeatTimeout { limit_ms });
                 }
                 if let Some(item) = state.items.pop_front() {
                     return item;
@@ -1626,6 +1709,131 @@ mod tests {
         }
 
         // Session is still healthy and accepts sends.
+        client.close_session().await.unwrap();
+        client.close().await.unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn ws_silent_network_cut_returns_heartbeat_timeout_on_read_and_send() {
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::accept_async;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hold_open = Arc::new(Notify::new());
+        let server_hold = Arc::clone(&hold_open);
+
+        let server = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(sock).await.unwrap();
+            let hello = ws.next().await.unwrap().unwrap();
+            assert!(matches!(hello, Message::Text(_)));
+            ws.send(Message::Text(
+                r#"{"type":"welcome","protocol":1,"feed":1,"heartbeatMs":50}"#.into(),
+            ))
+            .await
+            .unwrap();
+
+            // Stop sending while keeping the TCP connection open.
+            server_hold.notified().await;
+            drop(ws);
+        });
+
+        let url = format!("ws://{addr}/ws");
+        let mut client = WsClient::connect(&url, "tok.test").await.unwrap();
+        assert_eq!(client.liveness_timeout(), Duration::from_millis(150));
+
+        let read_err = tokio::time::timeout(Duration::from_secs(1), client.next_message())
+            .await
+            .expect("pending read must return within liveness limit")
+            .unwrap_err();
+        assert!(
+            matches!(read_err, Error::HeartbeatTimeout { limit_ms: 150 }),
+            "expected HeartbeatTimeout(150), got {read_err:?}"
+        );
+
+        let send_err = client
+            .new_order(NewOrderRequest {
+                req_id: 1,
+                cl_ord_id: 6001,
+                instrument: 1,
+                side: Side::Buy,
+                qty: Lots(1),
+                ord_type: OrderType::Limit,
+                price: Ticks(10_000),
+                tif: Tif::Gtc,
+                post_only: false,
+                reduce_only: false,
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(send_err, Error::HeartbeatTimeout { limit_ms: 150 }),
+            "expected HeartbeatTimeout(150) on send, got {send_err:?}"
+        );
+
+        hold_open.notify_one();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn ws_quiet_healthy_session_with_pings_stays_alive() {
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::accept_async;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(sock).await.unwrap();
+            let hello = ws.next().await.unwrap().unwrap();
+            assert!(matches!(hello, Message::Text(_)));
+            ws.send(Message::Text(
+                r#"{"type":"welcome","protocol":1,"feed":1,"heartbeatMs":50}"#.into(),
+            ))
+            .await
+            .unwrap();
+
+            // Send pings every 45ms for 6 intervals (~270ms > 4 * 50ms and > 150ms limit).
+            for i in 0u8..6 {
+                tokio::time::sleep(Duration::from_millis(45)).await;
+                ws.send(Message::Ping(vec![i].into())).await.unwrap();
+                let pong = tokio::time::timeout(Duration::from_millis(200), ws.next())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+                assert!(matches!(pong, Message::Pong(p) if p.as_ref() == [i]));
+            }
+
+            // Send a data frame after >4 intervals to prove the session stayed open.
+            ws.send(Message::Text(r#"{"type":"heartbeat","seq":"99"}"#.into()))
+                .await
+                .unwrap();
+
+            let close_session = tokio::time::timeout(Duration::from_secs(1), ws.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert!(matches!(close_session, Message::Text(_)));
+        });
+
+        let url = format!("ws://{addr}/ws");
+        let mut client = WsClient::connect(&url, "tok.test").await.unwrap();
+        assert_eq!(client.liveness_timeout(), Duration::from_millis(150));
+
+        let msg = tokio::time::timeout(Duration::from_secs(2), client.next_message())
+            .await
+            .unwrap()
+            .unwrap();
+        let ServerMessage::Heartbeat(val) = msg else {
+            panic!("expected Heartbeat, got {msg:?}");
+        };
+        assert_eq!(val["seq"], "99");
+
         client.close_session().await.unwrap();
         client.close().await.unwrap();
         server.await.unwrap();

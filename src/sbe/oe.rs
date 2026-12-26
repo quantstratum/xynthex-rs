@@ -5,7 +5,7 @@
 //! (`xynthex.quantstratum.com:9879`).
 
 use std::fmt;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::{Buf, BytesMut};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -1084,6 +1084,20 @@ const fn app_header(block_length: u16, template_id: u16) -> SbeHeader {
     }
 }
 
+/// Default SBE Order Entry keepalive interval in milliseconds used if `EstablishmentAck.keepalive_interval` is `0`.
+pub const DEFAULT_SBE_OE_KEEPALIVE_MS: u64 = 5_000;
+
+const SBE_OE_LIVENESS_MULTIPLIER: u64 = 3;
+
+const fn oe_liveness_timeout(keepalive_ms: u32) -> Duration {
+    let base = if keepalive_ms > 0 {
+        keepalive_ms as u64
+    } else {
+        DEFAULT_SBE_OE_KEEPALIVE_MS
+    };
+    Duration::from_millis(base.saturating_mul(SBE_OE_LIVENESS_MULTIPLIER))
+}
+
 /// Async SBE Order Entry client over FIXP + SOFH + TLS (`xynthex.quantstratum.com:9879`).
 pub struct SbeOeClient<S = TlsStream<TcpStream>> {
     stream: S,
@@ -1091,6 +1105,8 @@ pub struct SbeOeClient<S = TlsStream<TcpStream>> {
     session_id: [u8; 16],
     next_seq_no: u64,
     keepalive_ms: u32,
+    liveness_timeout: Duration,
+    heartbeat_timeout_ms: Option<u64>,
     closed: bool,
 }
 
@@ -1100,6 +1116,8 @@ impl<S> fmt::Debug for SbeOeClient<S> {
             .field("session_id", &self.session_id)
             .field("next_seq_no", &self.next_seq_no)
             .field("keepalive_ms", &self.keepalive_ms)
+            .field("liveness_timeout", &self.liveness_timeout)
+            .field("heartbeat_timeout_ms", &self.heartbeat_timeout_ms)
             .field("closed", &self.closed)
             .finish_non_exhaustive()
     }
@@ -1137,6 +1155,24 @@ impl<S> SbeOeClient<S> {
     #[must_use]
     pub const fn keepalive_ms(&self) -> u32 {
         self.keepalive_ms
+    }
+
+    /// Returns the silent-cut liveness limit (`3 * keepalive_ms`, defaulting to
+    /// `15_000 ms` when `keepalive_ms` is `0`).
+    #[must_use]
+    #[inline]
+    pub const fn liveness_timeout(&self) -> Duration {
+        self.liveness_timeout
+    }
+
+    fn closed_error(&self) -> Option<Error> {
+        if let Some(limit_ms) = self.heartbeat_timeout_ms {
+            return Some(Error::HeartbeatTimeout { limit_ms });
+        }
+        if self.closed {
+            return Some(Error::ConnectionClosed);
+        }
+        None
     }
 }
 
@@ -1200,6 +1236,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SbeOeClient<S> {
                 session_id,
                 next_seq_no: 1,
                 keepalive_ms: keepalive_interval,
+                liveness_timeout: oe_liveness_timeout(keepalive_interval),
+                heartbeat_timeout_ms: None,
                 closed: false,
             }),
             FixpMessage::EstablishmentReject { code, reason, .. } => Err(Error::FixpReject {
@@ -1232,8 +1270,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SbeOeClient<S> {
         tif: Tif,
         exec_inst: ExecInst,
     ) -> Result<()> {
-        if self.closed {
-            return Err(Error::ConnectionClosed);
+        if let Some(err) = self.closed_error() {
+            return Err(err);
         }
         let payload = encode_new_order(
             cl_ord_id, instrument, side, qty, ord_type, price, tif, exec_inst,
@@ -1253,8 +1291,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SbeOeClient<S> {
         order_id: u64,
         cl_ord_id: u64,
     ) -> Result<()> {
-        if self.closed {
-            return Err(Error::ConnectionClosed);
+        if let Some(err) = self.closed_error() {
+            return Err(err);
         }
         let payload = encode_cancel_order(by, order_id, cl_ord_id);
         self.send_app(&payload).await
@@ -1274,8 +1312,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SbeOeClient<S> {
         price: Ticks,
         qty: Lots,
     ) -> Result<()> {
-        if self.closed {
-            return Err(Error::ConnectionClosed);
+        if let Some(err) = self.closed_error() {
+            return Err(err);
         }
         let payload = encode_replace_order(by, order_id, cl_ord_id, price, qty);
         self.send_app(&payload).await
@@ -1288,8 +1326,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SbeOeClient<S> {
     /// Returns [`Error::ConnectionClosed`], [`Error::Io`], [`Error::SbeCodec`],
     /// or [`Error::Overflow`].
     pub async fn report_replay_request(&mut self, from: u64) -> Result<()> {
-        if self.closed {
-            return Err(Error::ConnectionClosed);
+        if let Some(err) = self.closed_error() {
+            return Err(err);
         }
         let payload = encode_report_replay_request(from);
         self.send_app(&payload).await
@@ -1302,8 +1340,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SbeOeClient<S> {
     /// Returns [`Error::ConnectionClosed`], [`Error::Io`], [`Error::SbeCodec`],
     /// or [`Error::Overflow`].
     pub async fn place_trigger(&mut self, params: SbePlaceTrigger) -> Result<()> {
-        if self.closed {
-            return Err(Error::ConnectionClosed);
+        if let Some(err) = self.closed_error() {
+            return Err(err);
         }
         let payload = encode_place_trigger(params);
         self.send_app(&payload).await
@@ -1316,8 +1354,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SbeOeClient<S> {
     /// Returns [`Error::ConnectionClosed`], [`Error::Io`], [`Error::SbeCodec`],
     /// or [`Error::Overflow`].
     pub async fn cancel_trigger(&mut self, cl_ord_id: u64) -> Result<()> {
-        if self.closed {
-            return Err(Error::ConnectionClosed);
+        if let Some(err) = self.closed_error() {
+            return Err(err);
         }
         let payload = encode_cancel_trigger(cl_ord_id);
         self.send_app(&payload).await
@@ -1336,8 +1374,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SbeOeClient<S> {
         side: MassCancelSide,
         triggers: bool,
     ) -> Result<()> {
-        if self.closed {
-            return Err(Error::ConnectionClosed);
+        if let Some(err) = self.closed_error() {
+            return Err(err);
         }
         let payload = encode_mass_cancel(scope, instrument, side, triggers);
         self.send_app(&payload).await
@@ -1349,8 +1387,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SbeOeClient<S> {
     ///
     /// Returns [`Error::ConnectionClosed`], [`Error::Io`], or [`Error::SbeCodec`].
     pub async fn send_sequence_heartbeat(&mut self) -> Result<()> {
-        if self.closed {
-            return Err(Error::ConnectionClosed);
+        if let Some(err) = self.closed_error() {
+            return Err(err);
         }
         let msg = FixpMessage::Sequence {
             next_seq_no: self.next_seq_no,
@@ -1365,8 +1403,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SbeOeClient<S> {
     ///
     /// Returns [`Error::ConnectionClosed`], [`Error::Io`], or [`Error::SbeCodec`].
     pub async fn terminate(&mut self, reason: &str) -> Result<()> {
-        if self.closed {
-            return Err(Error::ConnectionClosed);
+        if let Some(err) = self.closed_error() {
+            return Err(err);
         }
         let msg = FixpMessage::Terminate {
             session_id: self.session_id,
@@ -1383,23 +1421,44 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SbeOeClient<S> {
     /// cancelling this future (for example via `tokio::time::timeout`) does not
     /// lose bytes or desynchronize the session.
     ///
+    /// Enforces the negotiated liveness limit (`3 * keepalive_ms`). If nothing
+    /// arrives within that window, marks the session closed and returns
+    /// [`Error::HeartbeatTimeout`]; every subsequent read or send also returns
+    /// [`Error::HeartbeatTimeout`].
+    ///
     /// # Errors
     ///
-    /// Returns [`Error::ConnectionClosed`], [`Error::Io`], or [`Error::SbeCodec`].
+    /// Returns [`Error::HeartbeatTimeout`], [`Error::ConnectionClosed`], [`Error::Io`],
+    /// or [`Error::SbeCodec`].
     pub async fn next_message(&mut self) -> Result<SbeOeInbound> {
-        let payload = match read_sofh(&mut self.stream, &mut self.read_buf).await {
-            Ok(payload) => payload,
-            Err(Error::ConnectionClosed) => {
+        if let Some(err) = self.closed_error() {
+            return Err(err);
+        }
+        let limit = self.liveness_timeout;
+        let payload = match tokio::time::timeout(
+            limit,
+            read_sofh(&mut self.stream, &mut self.read_buf),
+        )
+        .await
+        {
+            Ok(Ok(payload)) => payload,
+            Ok(Err(Error::ConnectionClosed)) => {
                 self.closed = true;
                 return Err(Error::ConnectionClosed);
             }
-            Err(Error::Io(err)) => {
+            Ok(Err(Error::Io(err))) => {
                 if err.kind() != std::io::ErrorKind::TimedOut {
                     self.closed = true;
                 }
                 return Err(Error::Io(err));
             }
-            Err(err) => return Err(err),
+            Ok(Err(err)) => return Err(err),
+            Err(_) => {
+                let limit_ms = u64::try_from(limit.as_millis()).unwrap_or(u64::MAX);
+                self.closed = true;
+                self.heartbeat_timeout_ms = Some(limit_ms);
+                return Err(Error::HeartbeatTimeout { limit_ms });
+            }
         };
         let msg = decode_oe_inbound(&payload)?;
         if matches!(msg, SbeOeInbound::Fixp(FixpMessage::Terminate { .. })) {
@@ -1409,8 +1468,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SbeOeClient<S> {
     }
 
     async fn send_app(&mut self, payload: &[u8]) -> Result<()> {
-        if self.closed {
-            return Err(Error::ConnectionClosed);
+        if let Some(err) = self.closed_error() {
+            return Err(err);
         }
         let next = self
             .next_seq_no
@@ -1422,8 +1481,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SbeOeClient<S> {
     }
 
     async fn send_frame(&mut self, payload: &[u8]) -> Result<()> {
-        if self.closed {
-            return Err(Error::ConnectionClosed);
+        if let Some(err) = self.closed_error() {
+            return Err(err);
         }
         match send_sofh(&mut self.stream, payload).await {
             Ok(()) => Ok(()),
@@ -2235,6 +2294,124 @@ mod tests {
 
         drop(client);
         done.notify_one();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn oe_silent_network_cut_returns_heartbeat_timeout_on_read_and_send() {
+        use std::sync::Arc;
+        use tokio::net::TcpListener;
+        use tokio::sync::Notify;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hold_open = Arc::new(Notify::new());
+        let server_hold = Arc::clone(&hold_open);
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let _ = complete_test_oe_handshake(&mut sock).await;
+
+            // Stay silent while keeping the TCP connection open.
+            server_hold.notified().await;
+            drop(sock);
+        });
+
+        let stream = TcpStream::connect(addr).await.unwrap();
+        let mut client = SbeOeClient::connect_stream(stream, 42, "tok.test", CodMode::On, 50)
+            .await
+            .unwrap();
+        assert_eq!(client.keepalive_ms(), 50);
+        assert_eq!(client.liveness_timeout(), Duration::from_millis(150));
+
+        let read_err = tokio::time::timeout(Duration::from_secs(1), client.next_message())
+            .await
+            .expect("pending SBE-OE read must return within liveness limit")
+            .unwrap_err();
+        assert!(
+            matches!(read_err, Error::HeartbeatTimeout { limit_ms: 150 }),
+            "expected HeartbeatTimeout(150), got {read_err:?}"
+        );
+
+        let send_err = client
+            .new_order(
+                1001,
+                1,
+                Side::Buy,
+                Lots(1),
+                OrderType::Limit,
+                Ticks(100),
+                Tif::Gtc,
+                ExecInst::NONE,
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(send_err, Error::HeartbeatTimeout { limit_ms: 150 }),
+            "expected HeartbeatTimeout(150) on send, got {send_err:?}"
+        );
+
+        hold_open.notify_one();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn oe_quiet_healthy_session_with_sequence_heartbeats_stays_alive() {
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let _ = complete_test_oe_handshake(&mut sock).await;
+
+            // Send 5 FIXP Sequence heartbeats every 50ms (~250ms > 4 intervals and > 150ms limit).
+            for seq in 1u64..=5 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                let hb = FixpMessage::Sequence { next_seq_no: seq };
+                send_sofh(&mut sock, &hb.encode().unwrap()).await.unwrap();
+            }
+
+            // Confirm the client can still send NewOrder after >4 intervals.
+            let mut srv_buf = BytesMut::with_capacity(512);
+            let raw = read_sofh(&mut sock, &mut srv_buf).await.unwrap();
+            assert!(matches!(
+                decode_oe_inbound(&raw).unwrap(),
+                SbeOeInbound::App(SbeOeMessage::NewOrder {
+                    cl_ord_id: 2001,
+                    ..
+                })
+            ));
+        });
+
+        let stream = TcpStream::connect(addr).await.unwrap();
+        let mut client = SbeOeClient::connect_stream(stream, 42, "tok.test", CodMode::On, 50)
+            .await
+            .unwrap();
+        assert_eq!(client.liveness_timeout(), Duration::from_millis(150));
+
+        for seq in 1u64..=5 {
+            let msg = client.next_message().await.unwrap();
+            assert_eq!(
+                msg,
+                SbeOeInbound::Fixp(FixpMessage::Sequence { next_seq_no: seq })
+            );
+        }
+
+        client
+            .new_order(
+                2001,
+                1,
+                Side::Buy,
+                Lots(1),
+                OrderType::Limit,
+                Ticks(100),
+                Tif::Gtc,
+                ExecInst::NONE,
+            )
+            .await
+            .unwrap();
         server.await.unwrap();
     }
 }

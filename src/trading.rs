@@ -52,6 +52,52 @@ use crate::ws::{NewOrderRequest, PlaceTriggerParams, ServerMessage, WsClient};
 /// Default timeout when awaiting a correlated WebSocket response frame.
 pub const DEFAULT_WS_ACTION_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Default total wait budget when retrying transient `503 IngressFull` REST reads.
+pub const DEFAULT_READ_RETRY_MAX_WAIT: Duration = Duration::from_secs(5);
+
+/// Default initial backoff delay before the first retry of a `503 IngressFull` REST read.
+pub const DEFAULT_READ_RETRY_INITIAL_DELAY: Duration = Duration::from_millis(200);
+
+/// Default maximum backoff delay between retries of a `503 IngressFull` REST read.
+pub const DEFAULT_READ_RETRY_MAX_DELAY: Duration = Duration::from_secs(1);
+
+/// Retry policy for transient `503 IngressFull` responses on read calls inside [`RestTrading`].
+///
+/// The venue returns `503 IngressFull:hub` until an account's first view is ready
+/// (about one second for a new account and about three seconds after a run change).
+/// Only read endpoints (`positions`, `instruments`, `orders`, `session`) are retried;
+/// order, cancel, and trigger writes are never retried.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ReadRetryConfig {
+    /// Maximum total wall-clock time to spend retrying before returning the last `503` error.
+    pub max_wait: Duration,
+    /// Initial backoff delay before the first retry.
+    pub initial_delay: Duration,
+    /// Maximum backoff delay between consecutive retries.
+    pub max_delay: Duration,
+}
+
+impl Default for ReadRetryConfig {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            max_wait: DEFAULT_READ_RETRY_MAX_WAIT,
+            initial_delay: DEFAULT_READ_RETRY_INITIAL_DELAY,
+            max_delay: DEFAULT_READ_RETRY_MAX_DELAY,
+        }
+    }
+}
+
+fn is_retryable_ingress_full(err: &Error) -> bool {
+    matches!(
+        err,
+        Error::Api {
+            status: 503,
+            reason,
+        } if reason.starts_with("IngressFull")
+    )
+}
+
 /// Detail message returned when a position exceeds `max_qty` and `split_oversize` is `false`.
 pub const OVERSIZE_SKIP_DETAIL: &str =
     "position exceeds max order size; close from ticket or enable split_oversize";
@@ -691,6 +737,7 @@ fn validate_replace_tickets(new_tickets: &[TriggerTicket]) -> Result<()> {
 pub struct RestTrading<'a> {
     rest: &'a RestClient,
     next_cl_ord_id: u64,
+    read_retry: ReadRetryConfig,
 }
 
 impl<'a> RestTrading<'a> {
@@ -708,7 +755,68 @@ impl<'a> RestTrading<'a> {
         Ok(Self {
             rest,
             next_cl_ord_id: start_cl_ord_id,
+            read_retry: ReadRetryConfig::default(),
         })
+    }
+
+    /// Configures the retry policy applied to transient `503 IngressFull` responses on
+    /// read calls (`positions`, `instruments`, `orders`, `session`).
+    ///
+    /// Order, cancel, and trigger writes are never retried regardless of this setting.
+    #[must_use]
+    pub const fn with_read_retry(mut self, config: ReadRetryConfig) -> Self {
+        self.read_retry = config;
+        self
+    }
+
+    /// Returns the configured [`ReadRetryConfig`].
+    #[must_use]
+    #[inline]
+    pub const fn read_retry(&self) -> ReadRetryConfig {
+        self.read_retry
+    }
+
+    async fn retry_read<T, F, Fut>(&self, mut op: F) -> Result<T>
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = Result<T>>,
+    {
+        let cfg = self.read_retry;
+        let start = tokio::time::Instant::now();
+        let mut delay = cfg.initial_delay;
+        loop {
+            match op().await {
+                Ok(val) => return Ok(val),
+                Err(err) if is_retryable_ingress_full(&err) => {
+                    if cfg.max_wait.is_zero() {
+                        return Err(err);
+                    }
+                    let elapsed = start.elapsed();
+                    let Some(remaining) = cfg.max_wait.checked_sub(elapsed) else {
+                        return Err(err);
+                    };
+                    if remaining.is_zero() {
+                        return Err(err);
+                    }
+                    let capped = if cfg.max_delay.is_zero() {
+                        delay
+                    } else {
+                        delay.min(cfg.max_delay)
+                    };
+                    let sleep_for = capped.min(remaining);
+                    if sleep_for.is_zero() {
+                        tokio::task::yield_now().await;
+                    } else {
+                        tokio::time::sleep(sleep_for).await;
+                    }
+                    delay = delay.saturating_mul(2);
+                    if !cfg.max_delay.is_zero() {
+                        delay = delay.min(cfg.max_delay);
+                    }
+                }
+                Err(err) => return Err(err),
+            }
+        }
     }
 
     /// Returns the next `clOrdId` that will be allocated.
@@ -742,14 +850,14 @@ impl<'a> RestTrading<'a> {
         instrument: u32,
         split_oversize: bool,
     ) -> Result<ClosePositionResult> {
-        let pos_ans = self
-            .rest
-            .positions(&PositionsQuery {
-                instrument: Some(instrument),
-                ..PositionsQuery::default()
-            })
+        let pos_query = PositionsQuery {
+            instrument: Some(instrument),
+            ..PositionsQuery::default()
+        };
+        let pos_ans = self.retry_read(|| self.rest.positions(&pos_query)).await?;
+        let inst_ans = self
+            .retry_read(|| self.rest.instruments(Some("active")))
             .await?;
-        let inst_ans = self.rest.instruments(Some("active")).await?;
 
         let pos = pos_ans
             .positions
@@ -802,14 +910,12 @@ impl<'a> RestTrading<'a> {
         let mut all_positions = Vec::new();
         let mut cursor: Option<String> = None;
         loop {
-            let ans = self
-                .rest
-                .positions(&PositionsQuery {
-                    instrument: instrument_filter,
-                    cursor: cursor.clone(),
-                    ..PositionsQuery::default()
-                })
-                .await?;
+            let pos_query = PositionsQuery {
+                instrument: instrument_filter,
+                cursor: cursor.clone(),
+                ..PositionsQuery::default()
+            };
+            let ans = self.retry_read(|| self.rest.positions(&pos_query)).await?;
             all_positions.extend(ans.positions.iter().map(PositionInput::from));
             if ans.next.is_none() {
                 break;
@@ -817,7 +923,9 @@ impl<'a> RestTrading<'a> {
             cursor = ans.next;
         }
 
-        let inst_ans = self.rest.instruments(Some("active")).await?;
+        let inst_ans = self
+            .retry_read(|| self.rest.instruments(Some("active")))
+            .await?;
         let limits: Vec<InstrumentLimits> = inst_ans
             .instruments
             .iter()
@@ -902,8 +1010,8 @@ impl<'a> RestTrading<'a> {
         instrument_filter: Option<u32>,
         triggers: bool,
     ) -> Result<CancelAllResult> {
-        let orders_ans = self.rest.orders().await?;
-        let session_ans = self.rest.session().await?;
+        let orders_ans = self.retry_read(|| self.rest.orders()).await?;
+        let session_ans = self.retry_read(|| self.rest.session()).await?;
         let my_session = session_ans.session;
 
         let mut own_session_orders = Vec::new();
