@@ -3,7 +3,7 @@
 [![License](https://img.shields.io/badge/license-MIT-blue)](./LICENSE)
 [![Crates.io](https://img.shields.io/crates/v/xynthex-rs)](https://crates.io/crates/xynthex-rs)
 [![Release](https://img.shields.io/github/v/release/quantstratum/xynthex-rs)](https://github.com/quantstratum/xynthex-rs/releases)
-[![Xynthex Server](https://img.shields.io/badge/xynthex%20server-v1.2.37-purple)](https://github.com/quantstratum/xynthex/releases/tag/v1.2.37)
+[![Xynthex Server](https://img.shields.io/badge/xynthex%20server-v1.2.60-purple)](https://github.com/quantstratum/xynthex/releases/tag/v1.2.60)
 [![Rust](https://img.shields.io/badge/rust-1.100.1%2B-orange.svg)](./rust-toolchain.toml)
 [![Stars](https://img.shields.io/github/stars/quantstratum/xynthex-rs.svg)](https://github.com/quantstratum/xynthex-rs/stargazers)
 [![Issues](https://img.shields.io/github/issues/quantstratum/xynthex-rs.svg)](https://github.com/quantstratum/xynthex-rs/issues)
@@ -23,6 +23,7 @@ The target Xynthex server version is pinned in [`XYNTHEX_VERSION`](./XYNTHEX_VER
 
 | `xynthex-rs` | Xynthex Server | OpenAPI | SBE Schema | FIX 4.4 |
 |---|---|---|---|---|
+| `0.7.x` | `1.2.60` | `1.2.60` (24 trading + 11 auth paths) | `22617` v4 / FIXP `2748` v0 | `FIX.4.4` + `q`/`r`/`20021` |
 | `0.6.x` | `1.2.37` | `1.2.37` (24 paths) | `22617` v4 / FIXP `2748` v0 | `FIX.4.4` + `q`/`r`/`20021` |
 | `0.5.x` | `1.2.20` | `1.2.20` (24 paths) | `22617` v4 / FIXP `2748` v0 | `FIX.4.4` + `q`/`r`/`20021` |
 | `0.4.x` | `1.2.12` | `1.2.12` (24 paths) | `22617` v4 / FIXP `2748` v0 | `FIX.4.4` + `q`/`r`/`20021` |
@@ -32,7 +33,8 @@ The target Xynthex server version is pinned in [`XYNTHEX_VERSION`](./XYNTHEX_VER
 
 ## Key Features
 
-- **Complete Coverage of All Five Xynthex TLS Gateways**:
+- **Complete Coverage of the Account API & All Five Xynthex TLS Gateways**:
+  - **Account & API Keys (`AuthClient`, `bootstrap_guest`)**: Full programmatic coverage of `/auth/*` including temporary 24-hour guest sign-in (`POST /auth/guest`) with in-memory `xynthex_session` cookie management, account preferences (`PATCH /auth/account`), test-fund deposits (`POST /auth/deposit` with local `0..=10^15` quanta validation), scoped Ed25519 API key lifecycle (`GET`/`POST`/`DELETE /auth/api-keys` with `allow_self` protection and `capped` detection), short-lived web gateway tokens (`POST /auth/gateway-token`), and one-call `bootstrap_guest` setup.
   - **REST API (`RestClient`)**: Public discovery (`/auth/config`, `/api/v1/status`, `/api/v1/openapi.json`), authenticated market data and account queries (current run `/api/v1/run`, paginated run history `/api/v1/runs` via `runs()`, instruments with `InstrumentsAnswer.run_id`, L2 books, trades, candles, index history, marks, funding, reference prices, account summary `/api/v1/account` with `ClosedTotals` (`collateral.closed`), `AccountAnswer.previous_run`, and `SettledRow.at_run_start`, paginated positions and Black-76 Greeks `/api/v1/positions` and `/api/v1/positions/{positionId}`, open triggers, fills with optional `adl` and `runId` filters via `fills(..., run_id)`, equity), and full REST order entry (by `instrument` ID or `NewOrderBody.symbol`), mass cancel, trigger management, and session lifecycle (`/api/v1/orders`, `/api/v1/client-orders/{clOrdId}`, `/api/v1/triggers`, `/api/v1/fills`, `/api/v1/session`).
   - **WebSocket (`WsClient`)**: Full-duplex JSON streaming (`/ws`) for real-time L2 book snapshots and deltas, trades, reference data, account snapshots and `collateral`/`accountSnapshot` frames (including `ClosedTotals` in `collateral.closed`), order-entry sessions (including `openSession` `takeover` / `sessionClosed` `"takenOver"`), order lifecycle (including `postOnly`, `reduceOnly`, and `massCancel`), conditional triggers, and `acctSeq` execution report replay.
   - **FIX 4.4 (`FixClient`)**: Pure-Rust SOH-delimited FIX 4.4 encoder/decoder and async TLS session client (`ACC<account_id>` to `XYNTHEX`) supporting `Logon` with `CancelOnDisconnect (20001)`, `SecurityListRequest`, `NewOrderSingle` (with `ExecInst (18)` post-only/reduce-only and `OcoGroup (20021)`), `OrderCancelReplaceRequest`, `OrderCancelRequest`, `OrderMassCancelRequest (q)` / `OrderMassCancelReport (r)`, `AccountReportRequest (U1)`, heartbeats, and `Logout`.
@@ -51,12 +53,14 @@ The target Xynthex server version is pinned in [`XYNTHEX_VERSION`](./XYNTHEX_VER
 
 ```mermaid
 flowchart LR
-    App["Your Rust Trading Bot / App"] --> REST["RestClient\n(HTTPS /api/v1/* & /auth/config)"]
+    App["Your Rust Trading Bot / App"] --> AUTH["AuthClient\n(HTTPS /auth/*)"]
+    App --> REST["RestClient\n(HTTPS /api/v1/* & /auth/config)"]
     App --> WS["WsClient\n(WSS /ws JSON)"]
     App --> FIX["FixClient\n(FIX 4.4 SOH over TLS)"]
     App --> SBEMD["SbeMdClient\n(4B LE SBE 1.0 over TLS)"]
     App --> SBEOE["SbeOeClient\n(SOFH + FIXP + SBE 1.0 over TLS)"]
-    REST -->|":443 HTTPS"| Venue["xynthex.quantstratum.com"]
+    AUTH -->|":443 HTTPS"| Venue["xynthex.quantstratum.com"]
+    REST -->|":443 HTTPS"| Venue
     WS -->|":443 WSS"| Venue
     FIX -->|":9878 TLS TCP"| Venue
     SBEOE -->|":9879 TLS TCP"| Venue
@@ -67,7 +71,8 @@ flowchart LR
 
 | Module | Role | Unsafe Policy |
 |---|---|---|
-| `xynthex_rs` (`src/lib.rs`) | Crate root, re-exports (`Error`, `Result`, `Ticks`, `Lots`, `SignedLots`, `CashQuanta`, `Dec128`, `ReasonCode`, `CancelReason`, `ExecInst`, `MassCancelScope`, `MassCancelSide`, `MassCancelOutcome`, `ClientConfig`) | `#![forbid(unsafe_code)]` |
+| `xynthex_rs` (`src/lib.rs`) | Crate root, re-exports (`AuthClient`, `bootstrap_guest`, `Error`, `Result`, `Ticks`, `Lots`, `SignedLots`, `CashQuanta`, `Dec128`, `ReasonCode`, `CancelReason`, `ExecInst`, `MassCancelScope`, `MassCancelSide`, `MassCancelOutcome`, `ClientConfig`) | `#![forbid(unsafe_code)]` |
+| `xynthex_rs::auth` (`src/auth.rs`) | Async `AuthClient`, `bootstrap_guest`, `GuestBootstrapOptions`, `GuestSession`, and typed `/auth/*` request/response models with secret redaction | `#![forbid(unsafe_code)]` |
 | `xynthex_rs::types` (`src/types.rs`) | Exact fixed-point units, unified S1 `ReasonCode` (`0..=34`), `CancelReason`, `ExecInst`, mass-cancel enums, serde string-integer helpers, and TLS connector | `#![forbid(unsafe_code)]` |
 | `xynthex_rs::error` (`src/error.rs`) | Typed `#[non_exhaustive]` `Error` enum (`thiserror`) and `Result<T>` alias | `#![forbid(unsafe_code)]` |
 | `xynthex_rs::rest` (`src/rest.rs`) | Async `RestClient` and typed request/response models for `/auth/config` and `/api/v1/*` (market data, account, positions, Greeks, orders, mass cancel, triggers, fills, session) | `#![forbid(unsafe_code)]` |
@@ -117,11 +122,88 @@ Or add `xynthex-rs` directly to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-xynthex-rs = "0.6"
+xynthex-rs = "0.7"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
+## Account Authentication & Web-to-Client Parity
+
+### Google OIDC vs. Temporary Guest Accounts
+
+- **Temporary Guest Accounts (fully automated)**: call `bootstrap_guest(DEFAULT_REST_ORIGIN, &opts)` or `AuthClient::create_guest()` to create a 24-hour guest account, configure its role and cancel-on-disconnect preference, deposit test funds, and mint an API key in one flow. Calling `auth.logout().await` on a guest session immediately deletes the guest account and revokes all of its API keys.
+- **Persistent Google Accounts (browser sign-in + API key)**: Google OIDC (`/auth/google/login`) is browser-only. Sign in once at [https://xynthex.quantstratum.com](https://xynthex.quantstratum.com), open **API Keys**, and create a key with the `account` scope (plus `trade` if you also want to trade with it). Pass that key to `AuthClient::with_api_key(DEFAULT_REST_ORIGIN, token)` for headless account management, deposits, and key rotation.
+
+### Web-to-Client Action Mapping
+
+| Web App Action | Endpoint | `xynthex-rs` Function |
+|---|---|---|
+| Check auth service health | `GET /auth/health` | `AuthClient::health` |
+| Discover endpoints & auth modes | `GET /auth/config` | `AuthClient::config` / `RestClient::auth_config` |
+| Fetch account OpenAPI 3.1 schema | `GET /auth/openapi.json` | `AuthClient::openapi` |
+| Sign in as temporary guest | `POST /auth/guest` | `AuthClient::create_guest` / `bootstrap_guest` |
+| Sign out (deletes guest account) | `POST /auth/logout` | `AuthClient::logout` |
+| View signed-in account profile | `GET /auth/me` | `AuthClient::me` |
+| Change role or cancel-on-disconnect | `PATCH /auth/account` | `AuthClient::update_account` |
+| Deposit test cash / XYZ funds | `POST /auth/deposit` | `AuthClient::deposit` |
+| List personal API keys | `GET /auth/api-keys` | `AuthClient::list_api_keys` |
+| Create scoped API key | `POST /auth/api-keys` | `AuthClient::create_api_key` |
+| Revoke API key (`allow_self` guard) | `DELETE /auth/api-keys/{id}` | `AuthClient::revoke_api_key` |
+| Mint 15-minute web gateway token | `POST /auth/gateway-token` | `AuthClient::gateway_token` |
+| Place / replace / cancel orders | `POST`/`PUT`/`DELETE /api/v1/orders` | `RestClient` / `WsClient` / `FixClient` / `SbeOeClient` |
+
 ## Quick Start
+
+### 0. Guest Bootstrap & Account Management (`AuthClient` + `bootstrap_guest`)
+
+```rust,no_run
+use xynthex_rs::auth::{
+    AccountRole, AuthClient, CreateApiKeyBody, DepositBody, GuestBootstrapOptions, KeyScope,
+    bootstrap_guest,
+};
+use xynthex_rs::types::DEFAULT_REST_ORIGIN;
+
+#[tokio::main]
+async fn main() -> xynthex_rs::Result<()> {
+    // One-call guest bootstrap against https://xynthex.quantstratum.com:
+    // creates a guest account, sets role, deposits 10,000 USDC (10^10 quanta),
+    // and mints a trade+account API key.
+    let session = bootstrap_guest(
+        DEFAULT_REST_ORIGIN,
+        &GuestBootstrapOptions {
+            role: Some(AccountRole::Retail),
+            cancel_on_disconnect: Some(true),
+            cash: Some(10_000_000_000),
+            label: Some("quickstart-bot".to_owned()),
+            ..GuestBootstrapOptions::default()
+        },
+    )
+    .await?;
+
+    // Trade immediately using the pre-configured RestClient or ClientConfig
+    let _account = session.rest.account().await?;
+
+    // Manage the same account headlessly using the account-scoped API key
+    let auth_by_key = AuthClient::with_api_key(DEFAULT_REST_ORIGIN, &session.api_key.token)?;
+    let _me = auth_by_key.me().await?;
+    let _dep = auth_by_key
+        .deposit(&DepositBody { cash: Some(1_000_000_000), base: None })
+        .await?;
+    let extra = auth_by_key
+        .create_api_key(&CreateApiKeyBody {
+            label: "trade-only".to_owned(),
+            role: None,
+            ttl_days: Some(1),
+            scopes: Some(vec![KeyScope::Trade]),
+        })
+        .await?;
+    let _keys = auth_by_key.list_api_keys().await?;
+    let _revoked = auth_by_key.revoke_api_key(&extra.key.id, false).await?;
+
+    // Clean up: deletes the temporary guest account and revokes all of its keys
+    session.auth.logout().await?;
+    Ok(())
+}
+```
 
 ### 1. REST API (`RestClient`)
 
@@ -304,6 +386,7 @@ async fn main() -> xynthex_rs::Result<()> {
 xynthex-rs/
 ├── src/
 │   ├── lib.rs            # Crate root (#![forbid(unsafe_code)], #![deny(missing_docs)])
+│   ├── auth.rs           # Async AuthClient (/auth/*), bootstrap_guest, and account/API-key models
 │   ├── types.rs          # Exact fixed-point units, ReasonCode (0..=34), shared enums & TLS config
 │   ├── error.rs          # Typed #[non_exhaustive] Error enum (thiserror)
 │   ├── rest.rs           # Async REST client (/api/v1/* and /auth/config)

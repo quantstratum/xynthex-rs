@@ -3,8 +3,10 @@
 //! Official pure-Rust client library for the Xynthex multi-instrument exchange.
 //!
 //! `xynthex-rs` implements wire-accurate, exact-integer async clients and codecs
-//! for all five Xynthex TLS gateways:
+//! for the Xynthex account API and all five Xynthex TLS gateways:
 //!
+//! - [`auth::AuthClient`] and [`auth::bootstrap_guest`]: Account lifecycle, guest sessions,
+//!   deposits, and scoped API keys (`/auth/*`).
 //! - [`rest::RestClient`]: HTTPS REST API (`/api/v1/*` and `/auth/config`).
 //! - [`ws::WsClient`]: WSS JSON WebSocket API (`/ws`).
 //! - [`fix::FixClient`]: FIX 4.4 over TLS (`:9878`).
@@ -14,6 +16,7 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+pub mod auth;
 pub mod error;
 pub mod fix;
 pub mod rest;
@@ -22,8 +25,14 @@ pub mod types;
 pub mod ws;
 
 /// Target Xynthex server release that this client version is built and verified against.
-pub const XYNTHEX_SERVER_VERSION: &str = "1.2.37";
+pub const XYNTHEX_SERVER_VERSION: &str = "1.2.60";
 
+pub use auth::{
+    AccountRole, ApiKeyList, ApiKeyRecord, AuthClient, CreateApiKeyBody, CreatedApiKey,
+    DepositAccepted, DepositBody, GatewayToken, GuestBootstrapOptions, GuestSession, Health,
+    KeyScope, LoggedOut, MAX_DEPOSIT_QUANTA, PublicConfig, PublicEndpoints, Revoked,
+    UpdateAccountBody, UserKind, UserView, bootstrap_guest,
+};
 pub use error::{Error, Result};
 pub use types::{
     CancelReason, CashQuanta, ClientConfig, Dec128, ExecInst, Lots, MassCancelOutcome,

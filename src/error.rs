@@ -32,6 +32,17 @@ pub enum Error {
         reason: String,
     },
 
+    /// HTTP error response returned by the Xynthex account and auth API (`/auth/*`).
+    #[error("auth error (status {status}): {message}")]
+    Auth {
+        /// HTTP status code.
+        status: u16,
+        /// Server error message (`{"error": "..."}`) or bounded response body snippet.
+        message: String,
+        /// Optional `Retry-After` delay in seconds (for example on `429 Too Many Requests`).
+        retry_after: Option<u64>,
+    },
+
     /// JSON serialization or deserialization error.
     #[error("json error: {0}")]
     Json(#[from] serde_json::Error),
