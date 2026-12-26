@@ -350,6 +350,8 @@ async fn main() -> xynthex_rs::Result<()> {
 
 The venue closes any WebSocket connection that does not answer server `Ping` frames with `Pong` within three heartbeat intervals (`HeartbeatTimeout`, where the interval is announced in `welcome.heartbeatMs`). `WsClient` spawns an internal background reader task on connect that continuously reads frames, automatically replies to every `Ping` with `Pong` even while the application is not calling `next_message()`, queues decoded `ServerMessage` frames for `next_message()`, and marks the session closed immediately if the peer closes the connection so subsequent sends return `Error::ConnectionClosed`.
 
+The queue of unread incoming messages is bounded to `DEFAULT_WS_MAX_QUEUE` (`4096`) messages by default, and can be configured with `WsClient::connect_with_max_queue(url, token, max_queue)`. If the application reads more slowly than messages arrive and a new message arrives while the queue is full, `WsClient` clears the unread queue, closes the WebSocket connection, and returns `Error::SlowConsumer { limit }` on the next `next_message()` call and on every subsequent send. An application that reads continuously with `next_message()` will never hit this limit.
+
 ```rust,no_run
 use xynthex_rs::types::{
     CodMode, DEFAULT_WS_URL, Lots, OrderLookupBy, OrderType, Side, Ticks, Tif, TriggerOp,
@@ -391,7 +393,7 @@ async fn main() -> xynthex_rs::Result<()> {
 
 ### 3. FIX 4.4 (`FixClient`)
 
-Keeping a FIX 4.4 session alive is the application's responsibility. `FixClient` does not spawn a background heartbeat task. After calling `fix.logon(heartbeat_secs, cod)`, send `fix.heartbeat(None).await?` at least once every `heartbeat_secs` seconds (for example, on a timer every `heartbeat_secs / 2` seconds) and reply to any server `FixMsgType::TestRequest` with `fix.heartbeat(msg.get(112)).await?`. If the connection stays silent past the negotiated `HeartBtInt` tolerance, the server closes the session.
+Keeping a FIX 4.4 session alive is the application's responsibility. `FixClient` does not spawn a background heartbeat or reader task. After calling `fix.logon(heartbeat_secs, cod)`, send `fix.heartbeat(None).await?` at least once every `heartbeat_secs` seconds (for example, on a timer every `heartbeat_secs / 2` seconds) and reply to any server `FixMsgType::TestRequest` with `fix.heartbeat(msg.get(112)).await?`. If the connection stays silent past the negotiated `HeartBtInt` tolerance, the server closes the session. Because `FixClient` does not read in the background, after the venue closes a connection, sends keep returning without an error until the application reads the close via `next_message()`.
 
 ```rust,no_run
 use std::time::Duration;
@@ -470,6 +472,8 @@ async fn main() -> xynthex_rs::Result<()> {
 
 ### 4. SBE Market Data (`SbeMdClient`)
 
+`SbeMdClient` does not read in the background: after the venue closes a connection, sends keep returning without an error until the application reads the close via `next_message()`.
+
 ```rust,no_run
 use xynthex_rs::sbe::md::{SbeMdClient, SbeMdMessage, SbeScope};
 use xynthex_rs::types::{DEFAULT_HOST, DEFAULT_SBE_MD_PORT};
@@ -493,7 +497,7 @@ async fn main() -> xynthex_rs::Result<()> {
 
 ### 5. SBE Order Entry / FIXP (`SbeOeClient`)
 
-Keeping an SBE Order Entry (FIXP) session alive is the application's responsibility. `SbeOeClient` does not spawn a background keepalive task. After `SbeOeClient::connect(...)` establishes the session, read the negotiated interval with `oe.keepalive_ms()` and call `oe.send_sequence_heartbeat().await?` before that interval elapses (for example, every `keepalive_ms / 2`). If no message or FIXP `Sequence (8)` heartbeat is sent within the keepalive window, the server terminates the session with `keepalive interval lapsed`.
+Keeping an SBE Order Entry (FIXP) session alive is the application's responsibility. `SbeOeClient` does not spawn a background keepalive or reader task. After `SbeOeClient::connect(...)` establishes the session, read the negotiated interval with `oe.keepalive_ms()` and call `oe.send_sequence_heartbeat().await?` before that interval elapses (for example, every `keepalive_ms / 2`). If no message or FIXP `Sequence (8)` heartbeat is sent within the keepalive window, the server terminates the session with `keepalive interval lapsed`. Because `SbeOeClient` does not read in the background, after the venue closes a connection, sends keep returning without an error until the application reads the close via `next_message()`.
 
 ```rust,no_run
 use std::time::Duration;

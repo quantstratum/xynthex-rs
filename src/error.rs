@@ -55,6 +55,13 @@ pub enum Error {
     #[error("connection closed by peer")]
     ConnectionClosed,
 
+    /// Unread WebSocket message queue reached its configured limit and the connection was closed.
+    #[error("websocket slow consumer: unread message queue exceeded limit ({limit})")]
+    SlowConsumer {
+        /// Configured maximum number of unread messages.
+        limit: usize,
+    },
+
     /// Operation timed out.
     #[error("operation timed out")]
     Timeout,

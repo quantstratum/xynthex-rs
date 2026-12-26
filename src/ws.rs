@@ -3,6 +3,7 @@
 //! Async WebSocket client (`wss://xynthex.quantstratum.com/ws`) and typed JSON
 //! wire frames for market data, order entry, and account state.
 
+use std::collections::VecDeque;
 use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -12,7 +13,7 @@ use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::net::TcpStream;
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Mutex, Notify};
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
@@ -24,6 +25,10 @@ use crate::types::{
 
 /// WebSocket protocol version sent in `hello`.
 pub const WS_PROTOCOL_VERSION: u32 = 1;
+
+/// Default maximum number of unread incoming WebSocket messages buffered by
+/// [`WsClient`] before closing the connection with [`Error::SlowConsumer`].
+pub const DEFAULT_WS_MAX_QUEUE: usize = 4096;
 
 #[allow(clippy::trivially_copy_pass_by_ref)]
 const fn is_false(v: &bool) -> bool {
@@ -482,18 +487,65 @@ pub struct PlaceTriggerParams {
 
 type WsSink = SplitSink<WebSocketStream<MaybeTlsStream<TcpStream>>, Message>;
 
+struct QueueState {
+    items: VecDeque<Result<ServerMessage>>,
+    closed: bool,
+    slow_consumer: bool,
+}
+
+async fn push_or_overflow(
+    queue: &Mutex<QueueState>,
+    notify: &Notify,
+    writer: &Mutex<WsSink>,
+    slow_consumer: &AtomicBool,
+    closed: &AtomicBool,
+    max_queue: usize,
+    item: Result<ServerMessage>,
+) -> bool {
+    let overflowed = {
+        let mut state = queue.lock().await;
+        if state.items.len() >= max_queue {
+            state.items.clear();
+            state.items.shrink_to_fit();
+            state.slow_consumer = true;
+            state.closed = true;
+            slow_consumer.store(true, Ordering::Release);
+            closed.store(true, Ordering::Release);
+            true
+        } else {
+            state.items.push_back(item);
+            false
+        }
+    };
+    notify.notify_one();
+    if overflowed {
+        let mut w = writer.lock().await;
+        let _ = w.close().await;
+    }
+    overflowed
+}
+
 /// Async WebSocket client for Xynthex (`/ws`).
 ///
 /// On connect, `WsClient` splits the underlying WebSocket stream and spawns a
 /// background reader task that continuously reads incoming frames, answers
 /// server `Ping` frames with `Pong` even while the application is not calling
-/// [`Self::next_message`], queues decoded [`ServerMessage`] frames for
-/// [`Self::next_message`], and marks the connection closed as soon as the peer
-/// closes it so subsequent sends return [`Error::ConnectionClosed`].
+/// [`Self::next_message`], queues decoded [`ServerMessage`] frames up to the
+/// configured maximum queue size ([`DEFAULT_WS_MAX_QUEUE`] by default), and
+/// marks the connection closed as soon as the peer closes it so subsequent
+/// sends return [`Error::ConnectionClosed`].
+///
+/// If unread messages reach the configured limit and another frame arrives,
+/// `WsClient` clears the queue, closes the connection, and returns
+/// [`Error::SlowConsumer`] on the next [`Self::next_message`] call and on
+/// every subsequent send.
 pub struct WsClient {
     writer: Arc<Mutex<WsSink>>,
-    rx: mpsc::UnboundedReceiver<Result<ServerMessage>>,
+    queue: Arc<Mutex<QueueState>>,
+    notify: Arc<Notify>,
     closed: Arc<AtomicBool>,
+    slow_consumer: Arc<AtomicBool>,
+    max_queue: usize,
     reader_task: Option<JoinHandle<()>>,
     welcome: Value,
 }
@@ -511,7 +563,9 @@ impl fmt::Debug for WsClient {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("WsClient")
             .field("welcome", &self.welcome)
+            .field("max_queue", &self.max_queue)
             .field("closed", &self.closed.load(Ordering::Acquire))
+            .field("slow_consumer", &self.slow_consumer.load(Ordering::Acquire))
             .finish_non_exhaustive()
     }
 }
@@ -520,68 +574,148 @@ impl WsClient {
     /// Connects to `url` (e.g. `"wss://xynthex.quantstratum.com/ws"`), sends the
     /// `hello` handshake with `token`, and waits for the `welcome` frame.
     ///
+    /// Uses [`DEFAULT_WS_MAX_QUEUE`] as the unread message queue limit. Use
+    /// [`Self::connect_with_max_queue`] to configure a custom limit.
+    ///
     /// # Errors
     ///
     /// Returns [`Error::WebSocket`], [`Error::Json`], [`Error::ConnectionClosed`],
-    /// or [`Error::Api`] if the server responds with an `error` frame.
+    /// [`Error::SlowConsumer`], or [`Error::Api`] if the server responds with an
+    /// `error` frame.
     pub async fn connect(url: &str, token: &str) -> Result<Self> {
+        Self::connect_with_max_queue(url, token, DEFAULT_WS_MAX_QUEUE).await
+    }
+
+    /// Connects to `url` with a custom unread message queue limit `max_queue`,
+    /// sends the `hello` handshake with `token`, and waits for the `welcome` frame.
+    ///
+    /// If the number of unread incoming frames reaches `max_queue` and another
+    /// frame arrives, `WsClient` clears the queue, closes the connection, and
+    /// returns [`Error::SlowConsumer`] on the next [`Self::next_message`] and on
+    /// every subsequent send.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidConfig`] if `max_queue` is `0`, or
+    /// [`Error::WebSocket`], [`Error::Json`], [`Error::ConnectionClosed`],
+    /// [`Error::SlowConsumer`], or [`Error::Api`] if the server responds with an
+    /// `error` frame.
+    pub async fn connect_with_max_queue(url: &str, token: &str, max_queue: usize) -> Result<Self> {
+        if max_queue == 0 {
+            return Err(Error::InvalidConfig(
+                "websocket max_queue must be at least 1".to_owned(),
+            ));
+        }
+
         let (ws_stream, _) = connect_async(url).await?;
         let (sink, mut stream) = ws_stream.split();
         let writer = Arc::new(Mutex::new(sink));
         let closed = Arc::new(AtomicBool::new(false));
-        let (tx, rx) = mpsc::unbounded_channel::<Result<ServerMessage>>();
+        let slow_consumer = Arc::new(AtomicBool::new(false));
+        let queue = Arc::new(Mutex::new(QueueState {
+            items: VecDeque::new(),
+            closed: false,
+            slow_consumer: false,
+        }));
+        let notify = Arc::new(Notify::new());
 
         let reader_writer = Arc::clone(&writer);
         let reader_closed = Arc::clone(&closed);
+        let reader_slow_consumer = Arc::clone(&slow_consumer);
+        let reader_queue = Arc::clone(&queue);
+        let reader_notify = Arc::clone(&notify);
         let reader_task = tokio::spawn(async move {
             while let Some(item) = stream.next().await {
                 match item {
                     Ok(Message::Text(text)) => {
                         let parsed = serde_json::from_str::<ServerMessage>(text.as_str())
                             .map_err(Error::from);
-                        if tx.send(parsed).is_err() {
-                            break;
+                        if push_or_overflow(
+                            &reader_queue,
+                            &reader_notify,
+                            &reader_writer,
+                            &reader_slow_consumer,
+                            &reader_closed,
+                            max_queue,
+                            parsed,
+                        )
+                        .await
+                        {
+                            return;
                         }
                     }
                     Ok(Message::Ping(payload)) => {
                         let mut w = reader_writer.lock().await;
                         if let Err(err) = w.send(Message::Pong(payload)).await {
                             reader_closed.store(true, Ordering::Release);
-                            let _ = tx.send(Err(Error::from(err)));
+                            {
+                                let mut state = reader_queue.lock().await;
+                                if state.items.len() < max_queue {
+                                    state.items.push_back(Err(Error::from(err)));
+                                }
+                                state.closed = true;
+                            }
+                            reader_notify.notify_one();
                             return;
                         }
                     }
                     Ok(Message::Pong(_) | Message::Frame(_)) => {}
                     Ok(Message::Close(_)) => {
                         reader_closed.store(true, Ordering::Release);
-                        let _ = tx.send(Err(Error::ConnectionClosed));
+                        {
+                            let mut state = reader_queue.lock().await;
+                            state.closed = true;
+                        }
+                        reader_notify.notify_one();
                         return;
                     }
                     Ok(Message::Binary(_)) => {
-                        if tx
-                            .send(Err(Error::InvalidConfig(
-                                "unexpected binary frame on json websocket".to_owned(),
-                            )))
-                            .is_err()
+                        let err = Err(Error::InvalidConfig(
+                            "unexpected binary frame on json websocket".to_owned(),
+                        ));
+                        if push_or_overflow(
+                            &reader_queue,
+                            &reader_notify,
+                            &reader_writer,
+                            &reader_slow_consumer,
+                            &reader_closed,
+                            max_queue,
+                            err,
+                        )
+                        .await
                         {
-                            break;
+                            return;
                         }
                     }
                     Err(err) => {
                         reader_closed.store(true, Ordering::Release);
-                        let _ = tx.send(Err(Error::from(err)));
+                        {
+                            let mut state = reader_queue.lock().await;
+                            if state.items.len() < max_queue {
+                                state.items.push_back(Err(Error::from(err)));
+                            }
+                            state.closed = true;
+                        }
+                        reader_notify.notify_one();
                         return;
                     }
                 }
             }
             reader_closed.store(true, Ordering::Release);
-            let _ = tx.send(Err(Error::ConnectionClosed));
+            {
+                let mut state = reader_queue.lock().await;
+                state.closed = true;
+            }
+            reader_notify.notify_one();
         });
 
         let mut client = Self {
             writer,
-            rx,
+            queue,
+            notify,
             closed,
+            slow_consumer,
+            max_queue,
             reader_task: Some(reader_task),
             welcome: Value::Null,
         };
@@ -608,27 +742,58 @@ impl WsClient {
     }
 
     /// Returns the `welcome` payload received during the handshake.
+    #[inline]
     #[must_use]
     pub fn welcome(&self) -> &Value {
         &self.welcome
+    }
+
+    /// Returns the configured maximum number of unread incoming messages.
+    #[inline]
+    #[must_use]
+    pub const fn max_queue(&self) -> usize {
+        self.max_queue
+    }
+
+    fn closed_error(&self) -> Option<Error> {
+        if self.slow_consumer.load(Ordering::Acquire) {
+            return Some(Error::SlowConsumer {
+                limit: self.max_queue,
+            });
+        }
+        if self.closed.load(Ordering::Acquire) {
+            if self.slow_consumer.load(Ordering::Acquire) {
+                return Some(Error::SlowConsumer {
+                    limit: self.max_queue,
+                });
+            }
+            return Some(Error::ConnectionClosed);
+        }
+        None
     }
 
     /// Sends an arbitrary [`ClientMessage`] as a UTF-8 JSON text frame.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::ConnectionClosed`] if the connection has already closed,
+    /// Returns [`Error::SlowConsumer`] if the unread queue previously overflowed,
+    /// [`Error::ConnectionClosed`] if the connection has already closed,
     /// or [`Error::Json`] / [`Error::WebSocket`].
     pub async fn send_message(&mut self, msg: &ClientMessage) -> Result<()> {
-        if self.closed.load(Ordering::Acquire) {
-            return Err(Error::ConnectionClosed);
+        if let Some(err) = self.closed_error() {
+            return Err(err);
         }
         let text = serde_json::to_string(msg)?;
         let mut w = self.writer.lock().await;
-        if self.closed.load(Ordering::Acquire) {
-            return Err(Error::ConnectionClosed);
+        if let Some(err) = self.closed_error() {
+            return Err(err);
         }
         if let Err(err) = w.send(Message::Text(text.into())).await {
+            if self.slow_consumer.load(Ordering::Acquire) {
+                return Err(Error::SlowConsumer {
+                    limit: self.max_queue,
+                });
+            }
             self.closed.store(true, Ordering::Release);
             return Err(err.into());
         }
@@ -870,9 +1035,27 @@ impl WsClient {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::ConnectionClosed`], [`Error::WebSocket`], or [`Error::Json`].
+    /// Returns [`Error::SlowConsumer`] if the unread message queue exceeded the
+    /// configured limit, [`Error::ConnectionClosed`], [`Error::WebSocket`], or
+    /// [`Error::Json`].
     pub async fn next_message(&mut self) -> Result<ServerMessage> {
-        self.rx.recv().await.unwrap_or(Err(Error::ConnectionClosed))
+        loop {
+            {
+                let mut state = self.queue.lock().await;
+                if state.slow_consumer {
+                    return Err(Error::SlowConsumer {
+                        limit: self.max_queue,
+                    });
+                }
+                if let Some(item) = state.items.pop_front() {
+                    return item;
+                }
+                if state.closed {
+                    return Err(Error::ConnectionClosed);
+                }
+            }
+            self.notify.notified().await;
+        }
     }
 
     /// Sends a WebSocket close frame and stops the background reader task.
@@ -882,6 +1065,12 @@ impl WsClient {
     /// Returns [`Error::WebSocket`].
     pub async fn close(&mut self) -> Result<()> {
         self.closed.store(true, Ordering::Release);
+        {
+            let mut state = self.queue.lock().await;
+            state.closed = true;
+            state.items.clear();
+        }
+        self.notify.notify_one();
         let res = {
             let mut w = self.writer.lock().await;
             w.close().await
@@ -1267,5 +1456,178 @@ mod tests {
             matches!(send_err, Error::ConnectionClosed),
             "expected ConnectionClosed, got {send_err:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn ws_connect_with_zero_max_queue_is_rejected() {
+        let err = WsClient::connect_with_max_queue("ws://127.0.0.1:1/ws", "tok.test", 0)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::InvalidConfig(_)),
+            "expected InvalidConfig for max_queue=0, got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn ws_slow_consumer_closes_connection_and_errors_on_read_and_send() {
+        use std::time::Duration;
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::accept_async;
+
+        let max_queue = 8usize;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(sock).await.unwrap();
+
+            let hello = ws.next().await.unwrap().unwrap();
+            assert!(matches!(hello, Message::Text(_)));
+            ws.send(Message::Text(
+                r#"{"type":"welcome","protocol":1,"feed":1}"#.into(),
+            ))
+            .await
+            .unwrap();
+
+            // Wait for the client's subscribe frame before flooding.
+            let sub = ws.next().await.unwrap().unwrap();
+            assert!(matches!(sub, Message::Text(_)));
+
+            // Flood more than max_queue frames without waiting for the client to read.
+            for i in 0..(max_queue * 3) {
+                let frame = format!(r#"{{"type":"heartbeat","seq":"{i}"}}"#);
+                if ws.send(Message::Text(frame.into())).await.is_err() {
+                    break;
+                }
+            }
+
+            // Confirm the client closes the WebSocket connection.
+            let closed = tokio::time::timeout(Duration::from_secs(2), async {
+                while let Some(frame) = ws.next().await {
+                    match frame {
+                        Ok(Message::Close(_)) | Err(_) => return true,
+                        Ok(_) => {}
+                    }
+                }
+                true
+            })
+            .await;
+            assert!(
+                matches!(closed, Ok(true)),
+                "expected server to observe client close after slow consumer overflow"
+            );
+        });
+
+        let url = format!("ws://{addr}/ws");
+        let mut client = WsClient::connect_with_max_queue(&url, "tok.test", max_queue)
+            .await
+            .unwrap();
+        assert_eq!(client.max_queue(), max_queue);
+        client.subscribe(1, WsScope::All, None).await.unwrap();
+
+        // Do not read; let the server overflow the unread queue and trigger close.
+        server.await.unwrap();
+
+        let read_err = client.next_message().await.unwrap_err();
+        assert!(
+            matches!(read_err, Error::SlowConsumer { limit } if limit == max_queue),
+            "expected SlowConsumer {{ limit: {max_queue} }} on read, got {read_err:?}"
+        );
+
+        let send_err = client
+            .new_order(NewOrderRequest {
+                req_id: 3,
+                cl_ord_id: 5003,
+                instrument: 1,
+                side: Side::Buy,
+                qty: Lots(1),
+                ord_type: OrderType::Limit,
+                price: Ticks(10_000),
+                tif: Tif::Gtc,
+                post_only: false,
+                reduce_only: false,
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(send_err, Error::SlowConsumer { limit } if limit == max_queue),
+            "expected SlowConsumer {{ limit: {max_queue} }} on send, got {send_err:?}"
+        );
+
+        // Subsequent sends continue returning SlowConsumer.
+        let send_err_2 = client.close_session().await.unwrap_err();
+        assert!(
+            matches!(send_err_2, Error::SlowConsumer { limit } if limit == max_queue),
+            "expected SlowConsumer {{ limit: {max_queue} }} on second send, got {send_err_2:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn ws_continuous_reader_handles_more_than_max_queue_messages() {
+        use std::time::Duration;
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::accept_async;
+
+        let max_queue = 64usize;
+        let total_messages = max_queue * 4;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(sock).await.unwrap();
+
+            let hello = ws.next().await.unwrap().unwrap();
+            assert!(matches!(hello, Message::Text(_)));
+            ws.send(Message::Text(
+                r#"{"type":"welcome","protocol":1,"feed":1}"#.into(),
+            ))
+            .await
+            .unwrap();
+
+            let sub = ws.next().await.unwrap().unwrap();
+            assert!(matches!(sub, Message::Text(_)));
+
+            for i in 0..total_messages {
+                let frame = format!(r#"{{"type":"heartbeat","seq":"{i}"}}"#);
+                ws.send(Message::Text(frame.into())).await.unwrap();
+                // Pace bursts below max_queue so a continuous reader drains without overflowing.
+                if i % 16 == 15 {
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+            }
+
+            // Wait for the client to send a final frame confirming the session is still open.
+            let frame = tokio::time::timeout(Duration::from_secs(2), ws.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert!(matches!(frame, Message::Text(_)));
+        });
+
+        let url = format!("ws://{addr}/ws");
+        let mut client = WsClient::connect_with_max_queue(&url, "tok.test", max_queue)
+            .await
+            .unwrap();
+        client.subscribe(1, WsScope::All, None).await.unwrap();
+
+        for i in 0..total_messages {
+            let msg = tokio::time::timeout(Duration::from_secs(2), client.next_message())
+                .await
+                .unwrap()
+                .unwrap();
+            let ServerMessage::Heartbeat(val) = msg else {
+                panic!("expected Heartbeat at index {i}, got {msg:?}");
+            };
+            assert_eq!(val["seq"], i.to_string());
+        }
+
+        // Session is still healthy and accepts sends.
+        client.close_session().await.unwrap();
+        client.close().await.unwrap();
+        server.await.unwrap();
     }
 }
