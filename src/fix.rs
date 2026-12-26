@@ -7,13 +7,15 @@ use std::fmt;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::BytesMut;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio::time::Instant;
 use tokio_rustls::client::TlsStream;
 
 use crate::error::{Error, Result};
 use crate::types::{
     ExecInst, FixOrdType, Lots, MassCancelScope, Side, Tif, TriggerSource, connect_tls,
+    read_frame_with_liveness,
 };
 
 /// FIX 4.4 BeginString value (`8=FIX.4.4`).
@@ -399,6 +401,7 @@ pub struct FixClient<S = TlsStream<TcpStream>> {
     token: String,
     next_seq_num: u64,
     liveness_timeout: Duration,
+    last_rx: Instant,
     heartbeat_timeout_ms: Option<u64>,
     closed: bool,
 }
@@ -448,6 +451,7 @@ impl<S> FixClient<S> {
             liveness_timeout: Duration::from_secs(
                 DEFAULT_FIX_HEARTBEAT_SECS.saturating_mul(FIX_LIVENESS_MULTIPLIER),
             ),
+            last_rx: Instant::now(),
             heartbeat_timeout_ms: None,
             closed: false,
         }
@@ -502,6 +506,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> FixClient<S> {
         }
         self.liveness_timeout =
             Duration::from_secs(u64::from(heartbeat_secs).saturating_mul(FIX_LIVENESS_MULTIPLIER));
+        self.last_rx = Instant::now();
         self.next_seq_num = 1;
         let mut body = vec![
             (98, "0".to_owned()),
@@ -778,6 +783,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> FixClient<S> {
 
     /// Reads and decodes the next FIX 4.4 message from the TLS stream.
     ///
+    /// Cancellation safe: buffered bytes and the last receive timestamp live on
+    /// the client struct, so cancelling this future in `tokio::select!` (for
+    /// example on a periodic heartbeat tick) neither loses bytes nor resets the
+    /// liveness window.
+    ///
     /// Enforces the negotiated liveness limit (`3 * HeartBtInt`, defaulting to 90 s).
     /// If nothing arrives within that window, marks the session closed and returns
     /// [`Error::HeartbeatTimeout`]; every subsequent read or send also returns
@@ -791,45 +801,29 @@ impl<S: AsyncRead + AsyncWrite + Unpin> FixClient<S> {
         if let Some(err) = self.closed_error() {
             return Err(err);
         }
-        let limit = self.liveness_timeout;
-        let deadline = tokio::time::Instant::now() + limit;
-        loop {
-            if let Some(raw) = try_extract_frame(&mut self.read_buf)? {
-                let msg = decode_message(&raw)?;
-                if msg.msg_type == FixMsgType::Logon
-                    && let Some(hb_str) = msg.get(108)
-                    && let Ok(hb_secs) = hb_str.parse::<u64>()
-                    && hb_secs > 0
-                {
-                    self.liveness_timeout =
-                        Duration::from_secs(hb_secs.saturating_mul(FIX_LIVENESS_MULTIPLIER));
-                }
-                if msg.msg_type == FixMsgType::Logout {
-                    self.closed = true;
-                }
-                return Ok(msg);
-            }
-            match tokio::time::timeout_at(deadline, self.stream.read_buf(&mut self.read_buf)).await
-            {
-                Ok(Ok(0)) => {
-                    self.closed = true;
-                    return Err(Error::ConnectionClosed);
-                }
-                Ok(Ok(_)) => {}
-                Ok(Err(err)) => {
-                    if err.kind() != std::io::ErrorKind::TimedOut {
-                        self.closed = true;
-                    }
-                    return Err(err.into());
-                }
-                Err(_) => {
-                    let limit_ms = u64::try_from(limit.as_millis()).unwrap_or(u64::MAX);
-                    self.closed = true;
-                    self.heartbeat_timeout_ms = Some(limit_ms);
-                    return Err(Error::HeartbeatTimeout { limit_ms });
-                }
-            }
+        let raw = read_frame_with_liveness(
+            &mut self.stream,
+            &mut self.read_buf,
+            &mut self.last_rx,
+            self.liveness_timeout,
+            &mut self.heartbeat_timeout_ms,
+            &mut self.closed,
+            try_extract_frame,
+        )
+        .await?;
+        let msg = decode_message(&raw)?;
+        if msg.msg_type == FixMsgType::Logon
+            && let Some(hb_str) = msg.get(108)
+            && let Ok(hb_secs) = hb_str.parse::<u64>()
+            && hb_secs > 0
+        {
+            self.liveness_timeout =
+                Duration::from_secs(hb_secs.saturating_mul(FIX_LIVENESS_MULTIPLIER));
         }
+        if msg.msg_type == FixMsgType::Logout {
+            self.closed = true;
+        }
+        Ok(msg)
     }
 
     async fn send_raw(&mut self, msg_type: &str, body: &[(u32, String)]) -> Result<()> {
@@ -965,6 +959,7 @@ fn build_mass_cancel_request_body(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::io::AsyncReadExt;
 
     #[test]
     fn fix_message_encodes_body_length_and_checksum_and_round_trips() {
@@ -1474,6 +1469,195 @@ mod tests {
 
         // Session is still healthy and accepts sends.
         client.heartbeat(None).await.unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn fix_select_heartbeat_loop_detects_silent_cut() {
+        use std::sync::Arc;
+        use tokio::net::TcpListener;
+        use tokio::sync::Notify;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hold_open = Arc::new(Notify::new());
+        let server_hold = Arc::clone(&hold_open);
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = BytesMut::with_capacity(512);
+            loop {
+                if let Some(raw) = try_extract_frame(&mut buf).unwrap() {
+                    let msg = decode_message(&raw).unwrap();
+                    assert_eq!(msg.msg_type, FixMsgType::Logon);
+                    break;
+                }
+                let n = sock.read_buf(&mut buf).await.unwrap();
+                assert!(n > 0);
+            }
+
+            let logon_ack = encode_message(
+                "A",
+                1,
+                FIX_TARGET_COMP_ID,
+                "ACC42",
+                "20261226-12:00:00.000",
+                &[(98, "0".to_owned()), (108, "5".to_owned())],
+            );
+            sock.write_all(&logon_ack).await.unwrap();
+            sock.flush().await.unwrap();
+
+            // Stay silent while keeping the TCP connection open.
+            server_hold.notified().await;
+            drop(sock);
+        });
+
+        let stream = TcpStream::connect(addr).await.unwrap();
+        let mut client = FixClient::from_stream(stream, 42, "tok.test");
+        client.logon(5, None).await.unwrap();
+        let ack = client.next_message().await.unwrap();
+        assert_eq!(ack.msg_type, FixMsgType::Logon);
+
+        let limit = Duration::from_millis(120);
+        let hb_interval = Duration::from_millis(40);
+        client.set_liveness_timeout(limit);
+
+        let start = Instant::now();
+        let mut hb_timer = tokio::time::interval(hb_interval);
+        hb_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        hb_timer.tick().await;
+
+        let mut sent_hbs = 0u32;
+        let read_err = tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                tokio::select! {
+                    _ = hb_timer.tick() => {
+                        client.heartbeat(None).await.unwrap();
+                        sent_hbs += 1;
+                    }
+                    res = client.next_message() => {
+                        break res.unwrap_err();
+                    }
+                }
+            }
+        })
+        .await
+        .expect("select loop must detect silent cut instead of resetting timeout");
+
+        let elapsed = start.elapsed();
+        assert!(
+            matches!(read_err, Error::HeartbeatTimeout { limit_ms: 120 }),
+            "expected HeartbeatTimeout(120), got {read_err:?}"
+        );
+        assert!(
+            sent_hbs >= 2,
+            "expected at least 2 heartbeats cancelling next_message, got {sent_hbs}"
+        );
+        assert!(
+            elapsed <= limit + hb_interval + Duration::from_millis(80),
+            "expected detection near limit ({limit:?} + {hb_interval:?}), took {elapsed:?}"
+        );
+
+        let send_err = client.heartbeat(None).await.unwrap_err();
+        assert!(
+            matches!(send_err, Error::HeartbeatTimeout { limit_ms: 120 }),
+            "expected HeartbeatTimeout(120) on subsequent send, got {send_err:?}"
+        );
+
+        hold_open.notify_one();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn fix_application_pause_longer_than_limit_does_not_close_live_session() {
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = BytesMut::with_capacity(512);
+            loop {
+                if let Some(raw) = try_extract_frame(&mut buf).unwrap() {
+                    let msg = decode_message(&raw).unwrap();
+                    assert_eq!(msg.msg_type, FixMsgType::Logon);
+                    break;
+                }
+                let n = sock.read_buf(&mut buf).await.unwrap();
+                assert!(n > 0);
+            }
+
+            let logon_ack = encode_message(
+                "A",
+                1,
+                FIX_TARGET_COMP_ID,
+                "ACC42",
+                "20261226-12:00:00.000",
+                &[(98, "0".to_owned()), (108, "5".to_owned())],
+            );
+            sock.write_all(&logon_ack).await.unwrap();
+            sock.flush().await.unwrap();
+
+            // Keep sending heartbeats while the client pauses reading for > limit.
+            for seq in 2u64..=8 {
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                let hb = encode_message(
+                    "0",
+                    seq,
+                    FIX_TARGET_COMP_ID,
+                    "ACC42",
+                    "20261226-12:00:00.000",
+                    &[],
+                );
+                sock.write_all(&hb).await.unwrap();
+                sock.flush().await.unwrap();
+            }
+
+            // Confirm the client can still submit an order after the pause.
+            loop {
+                if let Some(raw) = try_extract_frame(&mut buf).unwrap() {
+                    let msg = decode_message(&raw).unwrap();
+                    assert_eq!(msg.msg_type, FixMsgType::Other("D".to_owned()));
+                    assert_eq!(msg.get(11), Some("4001"));
+                    break;
+                }
+                let n = sock.read_buf(&mut buf).await.unwrap();
+                assert!(n > 0);
+            }
+        });
+
+        let stream = TcpStream::connect(addr).await.unwrap();
+        let mut client = FixClient::from_stream(stream, 42, "tok.test");
+        client.logon(5, None).await.unwrap();
+        let ack = client.next_message().await.unwrap();
+        assert_eq!(ack.msg_type, FixMsgType::Logon);
+
+        client.set_liveness_timeout(Duration::from_millis(120));
+
+        // Pause reading longer than the 120ms liveness limit while server stays live.
+        tokio::time::sleep(Duration::from_millis(220)).await;
+
+        let msg = client.next_message().await.unwrap();
+        assert_eq!(msg.msg_type, FixMsgType::Heartbeat);
+
+        client
+            .new_order_single(
+                4001,
+                Some("XYZ-PERP"),
+                None,
+                Side::Buy,
+                Lots(1),
+                FixOrdType::Limit,
+                Some("100.00"),
+                None,
+                Some(Tif::Gtc),
+                ExecInst::NONE,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
         server.await.unwrap();
     }
 }

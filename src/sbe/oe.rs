@@ -10,6 +10,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use bytes::{Buf, BytesMut};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio::time::Instant;
 use tokio_rustls::client::TlsStream;
 
 use crate::error::{Error, Result};
@@ -23,6 +24,7 @@ use crate::sbe::fixp::{
 use crate::types::{
     CashQuanta, CodMode, Dec128, ExecInst, Lots, MassCancelScope, MassCancelSide, OrderLookupBy,
     OrderType, Side, SignedLots, Ticks, Tif, TriggerOp, TriggerSource, connect_tls,
+    read_frame_with_liveness,
 };
 
 /// Common 33-byte report header (`RPT_HDR`) present on account reports.
@@ -1106,6 +1108,7 @@ pub struct SbeOeClient<S = TlsStream<TcpStream>> {
     next_seq_no: u64,
     keepalive_ms: u32,
     liveness_timeout: Duration,
+    last_rx: Instant,
     heartbeat_timeout_ms: Option<u64>,
     closed: bool,
 }
@@ -1237,6 +1240,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SbeOeClient<S> {
                 next_seq_no: 1,
                 keepalive_ms: keepalive_interval,
                 liveness_timeout: oe_liveness_timeout(keepalive_interval),
+                last_rx: Instant::now(),
                 heartbeat_timeout_ms: None,
                 closed: false,
             }),
@@ -1417,9 +1421,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SbeOeClient<S> {
 
     /// Reads and decodes the next SOFH-framed FIXP or SBE-OE message.
     ///
-    /// Partial header and payload bytes are buffered internally across calls, so
-    /// cancelling this future (for example via `tokio::time::timeout`) does not
-    /// lose bytes or desynchronize the session.
+    /// Partial header and payload bytes and the last receive timestamp are
+    /// tracked internally across calls, so cancelling this future (for example
+    /// via `tokio::select!` or `tokio::time::timeout`) neither loses bytes nor
+    /// resets the liveness window.
     ///
     /// Enforces the negotiated liveness limit (`3 * keepalive_ms`). If nothing
     /// arrives within that window, marks the session closed and returns
@@ -1434,32 +1439,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SbeOeClient<S> {
         if let Some(err) = self.closed_error() {
             return Err(err);
         }
-        let limit = self.liveness_timeout;
-        let payload = match tokio::time::timeout(
-            limit,
-            read_sofh(&mut self.stream, &mut self.read_buf),
+        let payload = read_frame_with_liveness(
+            &mut self.stream,
+            &mut self.read_buf,
+            &mut self.last_rx,
+            self.liveness_timeout,
+            &mut self.heartbeat_timeout_ms,
+            &mut self.closed,
+            try_extract_sofh_frame,
         )
-        .await
-        {
-            Ok(Ok(payload)) => payload,
-            Ok(Err(Error::ConnectionClosed)) => {
-                self.closed = true;
-                return Err(Error::ConnectionClosed);
-            }
-            Ok(Err(Error::Io(err))) => {
-                if err.kind() != std::io::ErrorKind::TimedOut {
-                    self.closed = true;
-                }
-                return Err(Error::Io(err));
-            }
-            Ok(Err(err)) => return Err(err),
-            Err(_) => {
-                let limit_ms = u64::try_from(limit.as_millis()).unwrap_or(u64::MAX);
-                self.closed = true;
-                self.heartbeat_timeout_ms = Some(limit_ms);
-                return Err(Error::HeartbeatTimeout { limit_ms });
-            }
-        };
+        .await?;
         let msg = decode_oe_inbound(&payload)?;
         if matches!(msg, SbeOeInbound::Fixp(FixpMessage::Terminate { .. })) {
             self.closed = true;
@@ -2402,6 +2391,141 @@ mod tests {
         client
             .new_order(
                 2001,
+                1,
+                Side::Buy,
+                Lots(1),
+                OrderType::Limit,
+                Ticks(100),
+                Tif::Gtc,
+                ExecInst::NONE,
+            )
+            .await
+            .unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn oe_select_heartbeat_loop_detects_silent_cut() {
+        use std::sync::Arc;
+        use tokio::net::TcpListener;
+        use tokio::sync::Notify;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hold_open = Arc::new(Notify::new());
+        let server_hold = Arc::clone(&hold_open);
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let _ = complete_test_oe_handshake(&mut sock).await;
+
+            // Stay silent while keeping the TCP connection open.
+            server_hold.notified().await;
+            drop(sock);
+        });
+
+        let stream = TcpStream::connect(addr).await.unwrap();
+        let mut client = SbeOeClient::connect_stream(stream, 42, "tok.test", CodMode::On, 40)
+            .await
+            .unwrap();
+        assert_eq!(client.liveness_timeout(), Duration::from_millis(120));
+
+        let limit = Duration::from_millis(120);
+        let hb_interval = Duration::from_millis(40);
+        let start = Instant::now();
+        let mut hb_timer = tokio::time::interval(hb_interval);
+        hb_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        hb_timer.tick().await;
+
+        let mut sent_hbs = 0u32;
+        let read_err = tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                tokio::select! {
+                    _ = hb_timer.tick() => {
+                        client.send_sequence_heartbeat().await.unwrap();
+                        sent_hbs += 1;
+                    }
+                    res = client.next_message() => {
+                        break res.unwrap_err();
+                    }
+                }
+            }
+        })
+        .await
+        .expect("select loop must detect silent cut instead of resetting timeout");
+
+        let elapsed = start.elapsed();
+        assert!(
+            matches!(read_err, Error::HeartbeatTimeout { limit_ms: 120 }),
+            "expected HeartbeatTimeout(120), got {read_err:?}"
+        );
+        assert!(
+            sent_hbs >= 2,
+            "expected at least 2 heartbeats cancelling next_message, got {sent_hbs}"
+        );
+        assert!(
+            elapsed <= limit + hb_interval + Duration::from_millis(80),
+            "expected detection near limit ({limit:?} + {hb_interval:?}), took {elapsed:?}"
+        );
+
+        let send_err = client.send_sequence_heartbeat().await.unwrap_err();
+        assert!(
+            matches!(send_err, Error::HeartbeatTimeout { limit_ms: 120 }),
+            "expected HeartbeatTimeout(120) on subsequent send, got {send_err:?}"
+        );
+
+        hold_open.notify_one();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn oe_application_pause_longer_than_limit_does_not_close_live_session() {
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let _ = complete_test_oe_handshake(&mut sock).await;
+
+            // Keep sending FIXP Sequence heartbeats while the client pauses for > limit.
+            for seq in 1u64..=7 {
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                let hb = FixpMessage::Sequence { next_seq_no: seq };
+                send_sofh(&mut sock, &hb.encode().unwrap()).await.unwrap();
+            }
+
+            // Confirm the client can still submit a NewOrder after the pause.
+            let mut srv_buf = BytesMut::with_capacity(512);
+            let raw = read_sofh(&mut sock, &mut srv_buf).await.unwrap();
+            assert!(matches!(
+                decode_oe_inbound(&raw).unwrap(),
+                SbeOeInbound::App(SbeOeMessage::NewOrder {
+                    cl_ord_id: 4002,
+                    ..
+                })
+            ));
+        });
+
+        let stream = TcpStream::connect(addr).await.unwrap();
+        let mut client = SbeOeClient::connect_stream(stream, 42, "tok.test", CodMode::On, 40)
+            .await
+            .unwrap();
+        assert_eq!(client.liveness_timeout(), Duration::from_millis(120));
+
+        // Pause reading longer than the 120ms liveness limit while server stays live.
+        tokio::time::sleep(Duration::from_millis(220)).await;
+
+        let msg = client.next_message().await.unwrap();
+        assert!(matches!(
+            msg,
+            SbeOeInbound::Fixp(FixpMessage::Sequence { .. })
+        ));
+
+        client
+            .new_order(
+                4002,
                 1,
                 Side::Buy,
                 Lots(1),

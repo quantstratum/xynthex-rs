@@ -4,14 +4,19 @@
 //! serde string-integer helpers, and client configuration.
 
 use std::fmt;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::Poll;
 use std::time::Duration;
 
+use bytes::BytesMut;
 use rustls::ClientConfig as RustlsClientConfig;
 use rustls::RootCertStore;
 use rustls::pki_types::ServerName;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use tokio::io::{AsyncRead, AsyncReadExt, ReadBuf};
 use tokio::net::TcpStream;
+use tokio::time::Instant;
 use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
 
@@ -1191,6 +1196,97 @@ pub(crate) async fn connect_tls(host: &str, port: u16) -> Result<TlsStream<TcpSt
     let _ = tcp.set_nodelay(true);
     let stream = connector.connect(server_name, tcp).await?;
     Ok(stream)
+}
+
+/// Reads bytes into `read_buf` until `extract` yields a complete frame, enforcing
+/// a silent-cut liveness limit anchored at `last_rx` across cancelled calls.
+///
+/// Cancellation safe: `last_rx` and `read_buf` live on the client struct, so
+/// cancelling the future in `tokio::select!` preserves both buffered bytes and
+/// the elapsed liveness window. Before declaring a timeout, any bytes already
+/// buffered in the OS socket or TLS record layer are drained via a non-blocking
+/// immediate poll so an application pause longer than `liveness_timeout` does
+/// not close a live session.
+pub(crate) async fn read_frame_with_liveness<S, F>(
+    stream: &mut S,
+    read_buf: &mut BytesMut,
+    last_rx: &mut Instant,
+    liveness_timeout: Duration,
+    heartbeat_timeout_ms: &mut Option<u64>,
+    closed: &mut bool,
+    mut extract: F,
+) -> Result<Vec<u8>>
+where
+    S: AsyncRead + Unpin,
+    F: FnMut(&mut BytesMut) -> Result<Option<Vec<u8>>>,
+{
+    let mut chunk = [0u8; 4096];
+    loop {
+        if let Some(frame) = extract(read_buf)? {
+            return Ok(frame);
+        }
+
+        let immediate = std::future::poll_fn(|cx| {
+            let mut rb = ReadBuf::new(&mut chunk);
+            match Pin::new(&mut *stream).poll_read(cx, &mut rb) {
+                Poll::Ready(Ok(())) => Poll::Ready(Some(Ok(rb.filled().len()))),
+                Poll::Ready(Err(err)) => Poll::Ready(Some(Err(err))),
+                Poll::Pending => Poll::Ready(None),
+            }
+        })
+        .await;
+
+        match immediate {
+            Some(Ok(0)) => {
+                *closed = true;
+                return Err(Error::ConnectionClosed);
+            }
+            Some(Ok(n)) => {
+                *last_rx = Instant::now();
+                if let Some(slice) = chunk.get(..n) {
+                    read_buf.extend_from_slice(slice);
+                }
+                continue;
+            }
+            Some(Err(err)) => {
+                if err.kind() != std::io::ErrorKind::TimedOut {
+                    *closed = true;
+                }
+                return Err(err.into());
+            }
+            None => {}
+        }
+
+        let remaining = liveness_timeout.saturating_sub(last_rx.elapsed());
+        if remaining.is_zero() {
+            let limit_ms = u64::try_from(liveness_timeout.as_millis()).unwrap_or(u64::MAX);
+            *closed = true;
+            *heartbeat_timeout_ms = Some(limit_ms);
+            return Err(Error::HeartbeatTimeout { limit_ms });
+        }
+
+        match tokio::time::timeout(remaining, stream.read_buf(read_buf)).await {
+            Ok(Ok(0)) => {
+                *closed = true;
+                return Err(Error::ConnectionClosed);
+            }
+            Ok(Ok(_)) => {
+                *last_rx = Instant::now();
+            }
+            Ok(Err(err)) => {
+                if err.kind() != std::io::ErrorKind::TimedOut {
+                    *closed = true;
+                }
+                return Err(err.into());
+            }
+            Err(_) => {
+                let limit_ms = u64::try_from(liveness_timeout.as_millis()).unwrap_or(u64::MAX);
+                *closed = true;
+                *heartbeat_timeout_ms = Some(limit_ms);
+                return Err(Error::HeartbeatTimeout { limit_ms });
+            }
+        }
+    }
 }
 
 /// Serde helpers for decimal-string-encoded integers in REST and WebSocket JSON.
