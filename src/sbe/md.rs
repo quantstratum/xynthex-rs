@@ -918,12 +918,14 @@ pub struct SbeMdClient<S = TlsStream<TcpStream>> {
     stream: S,
     read_buf: BytesMut,
     logon_ack: MdLogonAck,
+    closed: bool,
 }
 
 impl<S> fmt::Debug for SbeMdClient<S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SbeMdClient")
             .field("logon_ack", &self.logon_ack)
+            .field("closed", &self.closed)
             .finish_non_exhaustive()
     }
 }
@@ -964,6 +966,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SbeMdClient<S> {
                 stream,
                 read_buf,
                 logon_ack: ack,
+                closed: false,
             }),
             SbeMdMessage::MdLogonReject { reason } => Err(Error::SbeMdReject { reason }),
             other => Err(Error::SbeCodec(format!(
@@ -976,36 +979,38 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SbeMdClient<S> {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Io`], [`Error::SbeCodec`], or [`Error::Overflow`].
+    /// Returns [`Error::ConnectionClosed`], [`Error::Io`], [`Error::SbeCodec`],
+    /// or [`Error::Overflow`].
     pub async fn subscribe(
         &mut self,
         request_id: u32,
         scope: SbeScope,
         instruments: &[u32],
     ) -> Result<()> {
+        if self.closed {
+            return Err(Error::ConnectionClosed);
+        }
         let raw = encode_subscribe(request_id, scope, instruments)?;
-        let framed = encode_md_frame(&raw)?;
-        self.stream.write_all(&framed).await?;
-        self.stream.flush().await?;
-        Ok(())
+        self.send_framed(&raw).await
     }
 
     /// Sends an `Unsubscribe (5)` frame.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Io`], [`Error::SbeCodec`], or [`Error::Overflow`].
+    /// Returns [`Error::ConnectionClosed`], [`Error::Io`], [`Error::SbeCodec`],
+    /// or [`Error::Overflow`].
     pub async fn unsubscribe(
         &mut self,
         request_id: u32,
         scope: SbeScope,
         instruments: &[u32],
     ) -> Result<()> {
+        if self.closed {
+            return Err(Error::ConnectionClosed);
+        }
         let raw = encode_unsubscribe(request_id, scope, instruments)?;
-        let framed = encode_md_frame(&raw)?;
-        self.stream.write_all(&framed).await?;
-        self.stream.flush().await?;
-        Ok(())
+        self.send_framed(&raw).await
     }
 
     /// Reads and decodes the next SBE Market Data message from the stream.
@@ -1018,8 +1023,41 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SbeMdClient<S> {
     ///
     /// Returns [`Error::ConnectionClosed`], [`Error::Io`], or [`Error::SbeCodec`].
     pub async fn next_message(&mut self) -> Result<SbeMdMessage> {
-        let payload = read_md_frame(&mut self.stream, &mut self.read_buf).await?;
+        let payload = match read_md_frame(&mut self.stream, &mut self.read_buf).await {
+            Ok(payload) => payload,
+            Err(Error::ConnectionClosed) => {
+                self.closed = true;
+                return Err(Error::ConnectionClosed);
+            }
+            Err(Error::Io(err)) => {
+                if err.kind() != std::io::ErrorKind::TimedOut {
+                    self.closed = true;
+                }
+                return Err(Error::Io(err));
+            }
+            Err(err) => return Err(err),
+        };
         decode_md_message(&payload)
+    }
+
+    async fn send_framed(&mut self, raw: &[u8]) -> Result<()> {
+        if self.closed {
+            return Err(Error::ConnectionClosed);
+        }
+        let framed = encode_md_frame(raw)?;
+        if let Err(err) = self.stream.write_all(&framed).await {
+            if err.kind() != std::io::ErrorKind::TimedOut {
+                self.closed = true;
+            }
+            return Err(err.into());
+        }
+        if let Err(err) = self.stream.flush().await {
+            if err.kind() != std::io::ErrorKind::TimedOut {
+                self.closed = true;
+            }
+            return Err(err.into());
+        }
+        Ok(())
     }
 }
 
@@ -1321,5 +1359,45 @@ mod tests {
     #[tokio::test]
     async fn md_client_resumes_after_timeout_mid_payload() {
         run_md_split_timeout_scenario(20).await;
+    }
+
+    #[tokio::test]
+    async fn md_first_send_after_peer_close_returns_connection_closed() {
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut srv_buf = BytesMut::with_capacity(256);
+            let logon_raw = read_md_frame(&mut sock, &mut srv_buf).await.unwrap();
+            assert_eq!(
+                decode_md_message(&logon_raw).unwrap(),
+                SbeMdMessage::MdLogon {
+                    token: "tok.test".to_owned(),
+                }
+            );
+            let ack_frame = encode_md_frame(&encode_test_logon_ack()).unwrap();
+            sock.write_all(&ack_frame).await.unwrap();
+            sock.flush().await.unwrap();
+            drop(sock);
+        });
+
+        let stream = TcpStream::connect(addr).await.unwrap();
+        let mut client = SbeMdClient::connect_stream(stream, "tok.test")
+            .await
+            .unwrap();
+
+        let read_err = client.next_message().await.unwrap_err();
+        assert!(matches!(read_err, Error::ConnectionClosed));
+
+        let sub_err = client.subscribe(1, SbeScope::All, &[]).await.unwrap_err();
+        assert!(matches!(sub_err, Error::ConnectionClosed));
+
+        let unsub_err = client.unsubscribe(2, SbeScope::All, &[]).await.unwrap_err();
+        assert!(matches!(unsub_err, Error::ConnectionClosed));
+
+        server.await.unwrap();
     }
 }
