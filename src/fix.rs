@@ -7,7 +7,7 @@ use std::fmt;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use bytes::BytesMut;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_rustls::client::TlsStream;
 
@@ -386,27 +386,29 @@ pub fn try_extract_frame(buf: &mut BytesMut) -> Result<Option<Vec<u8>>> {
 }
 
 /// Async FIX 4.4 client over TLS (`xynthex.quantstratum.com:9878`).
-pub struct FixClient {
-    stream: TlsStream<TcpStream>,
+pub struct FixClient<S = TlsStream<TcpStream>> {
+    stream: S,
     read_buf: BytesMut,
     account_id: u32,
     sender_comp_id: String,
     token: String,
     next_seq_num: u64,
+    closed: bool,
 }
 
-impl fmt::Debug for FixClient {
+impl<S> fmt::Debug for FixClient<S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("FixClient")
             .field("account_id", &self.account_id)
             .field("sender_comp_id", &self.sender_comp_id)
             .field("next_seq_num", &self.next_seq_num)
+            .field("closed", &self.closed)
             .field("token", &"<redacted>")
             .finish_non_exhaustive()
     }
 }
 
-impl FixClient {
+impl FixClient<TlsStream<TcpStream>> {
     /// Connects over TLS to `host:port` for `account_id` with Ed25519 `token`.
     ///
     /// Call [`FixClient::logon`] immediately after connecting.
@@ -421,14 +423,21 @@ impl FixClient {
         token: impl Into<String>,
     ) -> Result<Self> {
         let stream = connect_tls(host, port).await?;
-        Ok(Self {
+        Ok(Self::from_stream(stream, account_id, token))
+    }
+}
+
+impl<S> FixClient<S> {
+    fn from_stream(stream: S, account_id: u32, token: impl Into<String>) -> Self {
+        Self {
             stream,
             read_buf: BytesMut::with_capacity(8192),
             account_id,
             sender_comp_id: format!("ACC{account_id}"),
             token: token.into(),
             next_seq_num: 1,
-        })
+            closed: false,
+        }
     }
 
     /// Returns the `SenderCompID` (`ACC<account_id>`).
@@ -436,14 +445,20 @@ impl FixClient {
     pub fn sender_comp_id(&self) -> &str {
         &self.sender_comp_id
     }
+}
 
+impl<S: AsyncRead + AsyncWrite + Unpin> FixClient<S> {
     /// Sends a FIX 4.4 `Logon (A)` message with `ResetSeqNumFlag (141)=Y`,
     /// `Username (553)`, `Password (554)`, and optional `CancelOnDisconnect (20001)`.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Io`] or [`Error::InvalidConfig`] if `heartbeat_secs` is not in `1..=120`.
+    /// Returns [`Error::ConnectionClosed`], [`Error::Io`], or [`Error::InvalidConfig`]
+    /// if `heartbeat_secs` is not in `1..=120`.
     pub async fn logon(&mut self, heartbeat_secs: u16, cod: Option<bool>) -> Result<()> {
+        if self.closed {
+            return Err(Error::ConnectionClosed);
+        }
         if !(1..=120).contains(&heartbeat_secs) {
             return Err(Error::InvalidConfig(format!(
                 "FIX HeartBtInt must be 1..=120, got {heartbeat_secs}"
@@ -467,8 +482,11 @@ impl FixClient {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Io`].
+    /// Returns [`Error::ConnectionClosed`] or [`Error::Io`].
     pub async fn logout(&mut self, text: Option<&str>) -> Result<()> {
+        if self.closed {
+            return Err(Error::ConnectionClosed);
+        }
         let mut body = Vec::new();
         if let Some(t) = text {
             body.push((58, t.to_owned()));
@@ -480,8 +498,11 @@ impl FixClient {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Io`].
+    /// Returns [`Error::ConnectionClosed`] or [`Error::Io`].
     pub async fn heartbeat(&mut self, test_req_id: Option<&str>) -> Result<()> {
+        if self.closed {
+            return Err(Error::ConnectionClosed);
+        }
         let mut body = Vec::new();
         if let Some(id) = test_req_id {
             body.push((112, id.to_owned()));
@@ -493,8 +514,11 @@ impl FixClient {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Io`].
+    /// Returns [`Error::ConnectionClosed`] or [`Error::Io`].
     pub async fn test_request(&mut self, test_req_id: &str) -> Result<()> {
+        if self.closed {
+            return Err(Error::ConnectionClosed);
+        }
         self.send_raw("1", &[(112, test_req_id.to_owned())]).await
     }
 
@@ -506,8 +530,8 @@ impl FixClient {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Io`] or [`Error::InvalidConfig`] if `cl_ord_id == 0` or neither
-    /// `symbol` nor `security_id` is supplied.
+    /// Returns [`Error::ConnectionClosed`], [`Error::Io`], or [`Error::InvalidConfig`]
+    /// if `cl_ord_id == 0` or neither `symbol` nor `security_id` is supplied.
     #[allow(clippy::too_many_arguments)]
     pub async fn new_order_single(
         &mut self,
@@ -524,6 +548,9 @@ impl FixClient {
         trigger_source: Option<TriggerSource>,
         oco_group: Option<u64>,
     ) -> Result<()> {
+        if self.closed {
+            return Err(Error::ConnectionClosed);
+        }
         let body = build_new_order_single_body(
             self.account_id,
             cl_ord_id,
@@ -552,8 +579,9 @@ impl FixClient {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Io`] or [`Error::InvalidConfig`] if `cl_ord_id == 0` or if
-    /// `scope == MassCancelScope::Instrument` without `symbol` or `security_id`.
+    /// Returns [`Error::ConnectionClosed`], [`Error::Io`], or [`Error::InvalidConfig`]
+    /// if `cl_ord_id == 0` or if `scope == MassCancelScope::Instrument` without `symbol`
+    /// or `security_id`.
     pub async fn mass_cancel_request(
         &mut self,
         cl_ord_id: u64,
@@ -562,6 +590,9 @@ impl FixClient {
         security_id: Option<u32>,
         side: Option<Side>,
     ) -> Result<()> {
+        if self.closed {
+            return Err(Error::ConnectionClosed);
+        }
         let body = build_mass_cancel_request_body(
             cl_ord_id,
             scope,
@@ -577,7 +608,8 @@ impl FixClient {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Io`] or [`Error::InvalidConfig`] if `cl_ord_id == 0`.
+    /// Returns [`Error::ConnectionClosed`], [`Error::Io`], or [`Error::InvalidConfig`]
+    /// if `cl_ord_id == 0`.
     #[allow(clippy::too_many_arguments)]
     pub async fn cancel_order(
         &mut self,
@@ -589,6 +621,9 @@ impl FixClient {
         side: Side,
         qty: Option<Lots>,
     ) -> Result<()> {
+        if self.closed {
+            return Err(Error::ConnectionClosed);
+        }
         if cl_ord_id == 0 {
             return Err(Error::InvalidConfig("ClOrdID (11) must be >= 1".to_owned()));
         }
@@ -618,7 +653,8 @@ impl FixClient {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Io`] or [`Error::InvalidConfig`] if `cl_ord_id == 0`.
+    /// Returns [`Error::ConnectionClosed`], [`Error::Io`], or [`Error::InvalidConfig`]
+    /// if `cl_ord_id == 0`.
     #[allow(clippy::too_many_arguments)]
     pub async fn replace_order(
         &mut self,
@@ -631,6 +667,9 @@ impl FixClient {
         qty: Lots,
         price: &str,
     ) -> Result<()> {
+        if self.closed {
+            return Err(Error::ConnectionClosed);
+        }
         if cl_ord_id == 0 {
             return Err(Error::InvalidConfig("ClOrdID (11) must be >= 1".to_owned()));
         }
@@ -663,12 +702,15 @@ impl FixClient {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Io`].
+    /// Returns [`Error::ConnectionClosed`] or [`Error::Io`].
     pub async fn security_list_request(
         &mut self,
         security_req_id: &str,
         subscription_type: Option<u8>,
     ) -> Result<()> {
+        if self.closed {
+            return Err(Error::ConnectionClosed);
+        }
         let mut body = vec![(320, security_req_id.to_owned()), (559, "4".to_owned())];
         if let Some(sub) = subscription_type {
             body.push((263, sub.to_string()));
@@ -680,12 +722,15 @@ impl FixClient {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Io`].
+    /// Returns [`Error::ConnectionClosed`] or [`Error::Io`].
     pub async fn account_report_request(
         &mut self,
         req_id: &str,
         from_account_seq: u64,
     ) -> Result<()> {
+        if self.closed {
+            return Err(Error::ConnectionClosed);
+        }
         let body = vec![
             (20003, req_id.to_owned()),
             (20004, from_account_seq.to_string()),
@@ -701,16 +746,32 @@ impl FixClient {
     pub async fn next_message(&mut self) -> Result<FixMessage> {
         loop {
             if let Some(raw) = try_extract_frame(&mut self.read_buf)? {
-                return decode_message(&raw);
+                let msg = decode_message(&raw)?;
+                if msg.msg_type == FixMsgType::Logout {
+                    self.closed = true;
+                }
+                return Ok(msg);
             }
-            let n = self.stream.read_buf(&mut self.read_buf).await?;
-            if n == 0 {
-                return Err(Error::ConnectionClosed);
+            match self.stream.read_buf(&mut self.read_buf).await {
+                Ok(0) => {
+                    self.closed = true;
+                    return Err(Error::ConnectionClosed);
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    if err.kind() != std::io::ErrorKind::TimedOut {
+                        self.closed = true;
+                    }
+                    return Err(err.into());
+                }
             }
         }
     }
 
     async fn send_raw(&mut self, msg_type: &str, body: &[(u32, String)]) -> Result<()> {
+        if self.closed {
+            return Err(Error::ConnectionClosed);
+        }
         let seq = self.next_seq_num;
         let next = seq.checked_add(1).ok_or(Error::Overflow("fix seq_num"))?;
         let ts = utc_timestamp_now();
@@ -722,8 +783,18 @@ impl FixClient {
             &ts,
             body,
         );
-        self.stream.write_all(&frame).await?;
-        self.stream.flush().await?;
+        if let Err(err) = self.stream.write_all(&frame).await {
+            if err.kind() != std::io::ErrorKind::TimedOut {
+                self.closed = true;
+            }
+            return Err(err.into());
+        }
+        if let Err(err) = self.stream.flush().await {
+            if err.kind() != std::io::ErrorKind::TimedOut {
+                self.closed = true;
+            }
+            return Err(err.into());
+        }
         self.next_seq_num = next;
         Ok(())
     }
@@ -1052,5 +1123,132 @@ mod tests {
             format_utc_timestamp(1_700_000_000, 123),
             "20231114-22:13:20.123"
         );
+    }
+
+    #[tokio::test]
+    async fn fix_first_send_after_peer_close_returns_connection_closed() {
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = BytesMut::with_capacity(512);
+            loop {
+                if let Some(raw) = try_extract_frame(&mut buf).unwrap() {
+                    let msg = decode_message(&raw).unwrap();
+                    assert_eq!(msg.msg_type, FixMsgType::Logon);
+                    break;
+                }
+                let n = sock.read_buf(&mut buf).await.unwrap();
+                assert!(n > 0, "expected logon frame before eof");
+            }
+            drop(sock);
+        });
+
+        let stream = TcpStream::connect(addr).await.unwrap();
+        let mut client = FixClient::from_stream(stream, 42, "tok.test");
+        client.logon(30, None).await.unwrap();
+
+        let read_err = client.next_message().await.unwrap_err();
+        assert!(matches!(read_err, Error::ConnectionClosed));
+
+        let send_err = client
+            .new_order_single(
+                1001,
+                Some("XYZ-PERP"),
+                None,
+                Side::Buy,
+                Lots(1),
+                FixOrdType::Limit,
+                Some("100.00"),
+                None,
+                Some(Tif::Gtc),
+                ExecInst::NONE,
+                None,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(send_err, Error::ConnectionClosed));
+
+        let hb_err = client.heartbeat(None).await.unwrap_err();
+        assert!(matches!(hb_err, Error::ConnectionClosed));
+
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn fix_first_send_after_server_logout_returns_connection_closed() {
+        use std::sync::Arc;
+        use tokio::net::TcpListener;
+        use tokio::sync::Notify;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let done = Arc::new(Notify::new());
+        let server_done = Arc::clone(&done);
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = BytesMut::with_capacity(512);
+            loop {
+                if let Some(raw) = try_extract_frame(&mut buf).unwrap() {
+                    let msg = decode_message(&raw).unwrap();
+                    assert_eq!(msg.msg_type, FixMsgType::Logon);
+                    break;
+                }
+                let n = sock.read_buf(&mut buf).await.unwrap();
+                assert!(n > 0, "expected logon frame before eof");
+            }
+
+            let logout = encode_message(
+                "5",
+                1,
+                FIX_TARGET_COMP_ID,
+                "ACC42",
+                "20261226-12:00:00.000",
+                &[(58, "run ended".to_owned())],
+            );
+            sock.write_all(&logout).await.unwrap();
+            sock.flush().await.unwrap();
+
+            // Keep socket open while client verifies no bytes are written.
+            server_done.notified().await;
+            let mut trailing = [0u8; 64];
+            let n = sock.read(&mut trailing).await.unwrap();
+            assert_eq!(n, 0, "closed client must not write to socket after logout");
+        });
+
+        let stream = TcpStream::connect(addr).await.unwrap();
+        let mut client = FixClient::from_stream(stream, 42, "tok.test");
+        client.logon(30, None).await.unwrap();
+
+        let msg = client.next_message().await.unwrap();
+        assert_eq!(msg.msg_type, FixMsgType::Logout);
+
+        let send_err = client
+            .new_order_single(
+                1001,
+                Some("XYZ-PERP"),
+                None,
+                Side::Buy,
+                Lots(1),
+                FixOrdType::Limit,
+                Some("100.00"),
+                None,
+                Some(Tif::Gtc),
+                ExecInst::NONE,
+                None,
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(send_err, Error::ConnectionClosed));
+
+        drop(client);
+        done.notify_one();
+        server.await.unwrap();
     }
 }

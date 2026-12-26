@@ -1091,6 +1091,7 @@ pub struct SbeOeClient<S = TlsStream<TcpStream>> {
     session_id: [u8; 16],
     next_seq_no: u64,
     keepalive_ms: u32,
+    closed: bool,
 }
 
 impl<S> fmt::Debug for SbeOeClient<S> {
@@ -1099,6 +1100,7 @@ impl<S> fmt::Debug for SbeOeClient<S> {
             .field("session_id", &self.session_id)
             .field("next_seq_no", &self.next_seq_no)
             .field("keepalive_ms", &self.keepalive_ms)
+            .field("closed", &self.closed)
             .finish_non_exhaustive()
     }
 }
@@ -1198,6 +1200,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SbeOeClient<S> {
                 session_id,
                 next_seq_no: 1,
                 keepalive_ms: keepalive_interval,
+                closed: false,
             }),
             FixpMessage::EstablishmentReject { code, reason, .. } => Err(Error::FixpReject {
                 step: "Establish",
@@ -1215,7 +1218,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SbeOeClient<S> {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Io`], [`Error::SbeCodec`], or [`Error::Overflow`].
+    /// Returns [`Error::ConnectionClosed`], [`Error::Io`], [`Error::SbeCodec`],
+    /// or [`Error::Overflow`].
     #[allow(clippy::too_many_arguments)]
     pub async fn new_order(
         &mut self,
@@ -1228,6 +1232,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SbeOeClient<S> {
         tif: Tif,
         exec_inst: ExecInst,
     ) -> Result<()> {
+        if self.closed {
+            return Err(Error::ConnectionClosed);
+        }
         let payload = encode_new_order(
             cl_ord_id, instrument, side, qty, ord_type, price, tif, exec_inst,
         );
@@ -1238,13 +1245,17 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SbeOeClient<S> {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Io`], [`Error::SbeCodec`], or [`Error::Overflow`].
+    /// Returns [`Error::ConnectionClosed`], [`Error::Io`], [`Error::SbeCodec`],
+    /// or [`Error::Overflow`].
     pub async fn cancel_order(
         &mut self,
         by: OrderLookupBy,
         order_id: u64,
         cl_ord_id: u64,
     ) -> Result<()> {
+        if self.closed {
+            return Err(Error::ConnectionClosed);
+        }
         let payload = encode_cancel_order(by, order_id, cl_ord_id);
         self.send_app(&payload).await
     }
@@ -1253,7 +1264,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SbeOeClient<S> {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Io`], [`Error::SbeCodec`], or [`Error::Overflow`].
+    /// Returns [`Error::ConnectionClosed`], [`Error::Io`], [`Error::SbeCodec`],
+    /// or [`Error::Overflow`].
     pub async fn replace_order(
         &mut self,
         by: OrderLookupBy,
@@ -1262,6 +1274,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SbeOeClient<S> {
         price: Ticks,
         qty: Lots,
     ) -> Result<()> {
+        if self.closed {
+            return Err(Error::ConnectionClosed);
+        }
         let payload = encode_replace_order(by, order_id, cl_ord_id, price, qty);
         self.send_app(&payload).await
     }
@@ -1270,8 +1285,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SbeOeClient<S> {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Io`], [`Error::SbeCodec`], or [`Error::Overflow`].
+    /// Returns [`Error::ConnectionClosed`], [`Error::Io`], [`Error::SbeCodec`],
+    /// or [`Error::Overflow`].
     pub async fn report_replay_request(&mut self, from: u64) -> Result<()> {
+        if self.closed {
+            return Err(Error::ConnectionClosed);
+        }
         let payload = encode_report_replay_request(from);
         self.send_app(&payload).await
     }
@@ -1280,8 +1299,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SbeOeClient<S> {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Io`], [`Error::SbeCodec`], or [`Error::Overflow`].
+    /// Returns [`Error::ConnectionClosed`], [`Error::Io`], [`Error::SbeCodec`],
+    /// or [`Error::Overflow`].
     pub async fn place_trigger(&mut self, params: SbePlaceTrigger) -> Result<()> {
+        if self.closed {
+            return Err(Error::ConnectionClosed);
+        }
         let payload = encode_place_trigger(params);
         self.send_app(&payload).await
     }
@@ -1290,8 +1313,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SbeOeClient<S> {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Io`], [`Error::SbeCodec`], or [`Error::Overflow`].
+    /// Returns [`Error::ConnectionClosed`], [`Error::Io`], [`Error::SbeCodec`],
+    /// or [`Error::Overflow`].
     pub async fn cancel_trigger(&mut self, cl_ord_id: u64) -> Result<()> {
+        if self.closed {
+            return Err(Error::ConnectionClosed);
+        }
         let payload = encode_cancel_trigger(cl_ord_id);
         self.send_app(&payload).await
     }
@@ -1300,7 +1327,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SbeOeClient<S> {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Io`], [`Error::SbeCodec`], or [`Error::Overflow`].
+    /// Returns [`Error::ConnectionClosed`], [`Error::Io`], [`Error::SbeCodec`],
+    /// or [`Error::Overflow`].
     pub async fn mass_cancel(
         &mut self,
         scope: MassCancelScope,
@@ -1308,6 +1336,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SbeOeClient<S> {
         side: MassCancelSide,
         triggers: bool,
     ) -> Result<()> {
+        if self.closed {
+            return Err(Error::ConnectionClosed);
+        }
         let payload = encode_mass_cancel(scope, instrument, side, triggers);
         self.send_app(&payload).await
     }
@@ -1316,26 +1347,34 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SbeOeClient<S> {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Io`] or [`Error::SbeCodec`].
+    /// Returns [`Error::ConnectionClosed`], [`Error::Io`], or [`Error::SbeCodec`].
     pub async fn send_sequence_heartbeat(&mut self) -> Result<()> {
+        if self.closed {
+            return Err(Error::ConnectionClosed);
+        }
         let msg = FixpMessage::Sequence {
             next_seq_no: self.next_seq_no,
         };
-        send_sofh(&mut self.stream, &msg.encode()?).await
+        let encoded = msg.encode()?;
+        self.send_frame(&encoded).await
     }
 
     /// Sends a FIXP `Terminate (14)` frame to close the session gracefully.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Io`] or [`Error::SbeCodec`].
+    /// Returns [`Error::ConnectionClosed`], [`Error::Io`], or [`Error::SbeCodec`].
     pub async fn terminate(&mut self, reason: &str) -> Result<()> {
+        if self.closed {
+            return Err(Error::ConnectionClosed);
+        }
         let msg = FixpMessage::Terminate {
             session_id: self.session_id,
             code: 0,
             reason: reason.to_owned(),
         };
-        send_sofh(&mut self.stream, &msg.encode()?).await
+        let encoded = msg.encode()?;
+        self.send_frame(&encoded).await
     }
 
     /// Reads and decodes the next SOFH-framed FIXP or SBE-OE message.
@@ -1348,18 +1387,54 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SbeOeClient<S> {
     ///
     /// Returns [`Error::ConnectionClosed`], [`Error::Io`], or [`Error::SbeCodec`].
     pub async fn next_message(&mut self) -> Result<SbeOeInbound> {
-        let payload = read_sofh(&mut self.stream, &mut self.read_buf).await?;
-        decode_oe_inbound(&payload)
+        let payload = match read_sofh(&mut self.stream, &mut self.read_buf).await {
+            Ok(payload) => payload,
+            Err(Error::ConnectionClosed) => {
+                self.closed = true;
+                return Err(Error::ConnectionClosed);
+            }
+            Err(Error::Io(err)) => {
+                if err.kind() != std::io::ErrorKind::TimedOut {
+                    self.closed = true;
+                }
+                return Err(Error::Io(err));
+            }
+            Err(err) => return Err(err),
+        };
+        let msg = decode_oe_inbound(&payload)?;
+        if matches!(msg, SbeOeInbound::Fixp(FixpMessage::Terminate { .. })) {
+            self.closed = true;
+        }
+        Ok(msg)
     }
 
     async fn send_app(&mut self, payload: &[u8]) -> Result<()> {
+        if self.closed {
+            return Err(Error::ConnectionClosed);
+        }
         let next = self
             .next_seq_no
             .checked_add(1)
             .ok_or(Error::Overflow("fixp next_seq_no"))?;
-        send_sofh(&mut self.stream, payload).await?;
+        self.send_frame(payload).await?;
         self.next_seq_no = next;
         Ok(())
+    }
+
+    async fn send_frame(&mut self, payload: &[u8]) -> Result<()> {
+        if self.closed {
+            return Err(Error::ConnectionClosed);
+        }
+        match send_sofh(&mut self.stream, payload).await {
+            Ok(()) => Ok(()),
+            Err(Error::Io(err)) => {
+                if err.kind() != std::io::ErrorKind::TimedOut {
+                    self.closed = true;
+                }
+                Err(Error::Io(err))
+            }
+            Err(err) => Err(err),
+        }
     }
 }
 
@@ -2015,5 +2090,151 @@ mod tests {
             assert_eq!(err.to_string(), expected);
             server.await.unwrap();
         }
+    }
+
+    #[allow(clippy::unwrap_used, clippy::panic)]
+    async fn complete_test_oe_handshake(sock: &mut TcpStream) -> [u8; 16] {
+        let mut srv_buf = BytesMut::with_capacity(512);
+        let neg_raw = read_sofh(sock, &mut srv_buf).await.unwrap();
+        let (session_id, req_ts) = match FixpMessage::decode(&neg_raw).unwrap() {
+            FixpMessage::Negotiate {
+                session_id,
+                timestamp,
+                ..
+            } => (session_id, timestamp),
+            other => panic!("expected Negotiate, got {other:?}"),
+        };
+        let neg_resp = FixpMessage::NegotiationResponse {
+            session_id,
+            request_timestamp: req_ts,
+            server_flow: FlowType::Idempotent.to_wire(),
+            credentials: Vec::new(),
+        };
+        send_sofh(sock, &neg_resp.encode().unwrap()).await.unwrap();
+
+        let est_raw = read_sofh(sock, &mut srv_buf).await.unwrap();
+        let (est_ts, keepalive) = match FixpMessage::decode(&est_raw).unwrap() {
+            FixpMessage::Establish {
+                timestamp,
+                keepalive_interval,
+                ..
+            } => (timestamp, keepalive_interval),
+            other => panic!("expected Establish, got {other:?}"),
+        };
+        let est_ack = FixpMessage::EstablishmentAck {
+            session_id,
+            request_timestamp: est_ts,
+            keepalive_interval: keepalive,
+            next_seq_no: 1,
+        };
+        send_sofh(sock, &est_ack.encode().unwrap()).await.unwrap();
+        session_id
+    }
+
+    #[tokio::test]
+    async fn oe_first_send_after_peer_close_returns_connection_closed() {
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let _ = complete_test_oe_handshake(&mut sock).await;
+            drop(sock);
+        });
+
+        let stream = TcpStream::connect(addr).await.unwrap();
+        let mut client = SbeOeClient::connect_stream(stream, 42, "tok.test", CodMode::On, 5_000)
+            .await
+            .unwrap();
+
+        let read_err = client.next_message().await.unwrap_err();
+        assert!(matches!(read_err, Error::ConnectionClosed));
+
+        let send_err = client
+            .new_order(
+                1001,
+                1,
+                Side::Buy,
+                Lots(1),
+                OrderType::Limit,
+                Ticks(100),
+                Tif::Gtc,
+                ExecInst::NONE,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(send_err, Error::ConnectionClosed));
+
+        let hb_err = client.send_sequence_heartbeat().await.unwrap_err();
+        assert!(matches!(hb_err, Error::ConnectionClosed));
+
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn oe_first_send_after_server_terminate_returns_connection_closed() {
+        use std::sync::Arc;
+        use tokio::net::TcpListener;
+        use tokio::sync::Notify;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let done = Arc::new(Notify::new());
+        let server_done = Arc::clone(&done);
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let session_id = complete_test_oe_handshake(&mut sock).await;
+            let term = FixpMessage::Terminate {
+                session_id,
+                code: 0,
+                reason: "run ended".to_owned(),
+            };
+            send_sofh(&mut sock, &term.encode().unwrap()).await.unwrap();
+
+            // Keep socket open while client verifies no bytes are written.
+            server_done.notified().await;
+            let mut trailing = [0u8; 64];
+            let n = sock.read(&mut trailing).await.unwrap();
+            assert_eq!(
+                n, 0,
+                "closed client must not write to socket after terminate"
+            );
+        });
+
+        let stream = TcpStream::connect(addr).await.unwrap();
+        let mut client = SbeOeClient::connect_stream(stream, 42, "tok.test", CodMode::On, 5_000)
+            .await
+            .unwrap();
+
+        let inbound = client.next_message().await.unwrap();
+        assert!(matches!(
+            inbound,
+            SbeOeInbound::Fixp(FixpMessage::Terminate { .. })
+        ));
+
+        let send_err = client
+            .new_order(
+                1001,
+                1,
+                Side::Buy,
+                Lots(1),
+                OrderType::Limit,
+                Ticks(100),
+                Tif::Gtc,
+                ExecInst::NONE,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(send_err, Error::ConnectionClosed));
+
+        let term_err = client.terminate("bye").await.unwrap_err();
+        assert!(matches!(term_err, Error::ConnectionClosed));
+
+        drop(client);
+        done.notify_one();
+        server.await.unwrap();
     }
 }
