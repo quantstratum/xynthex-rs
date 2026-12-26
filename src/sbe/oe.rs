@@ -88,7 +88,8 @@ pub struct SbePlaceTrigger {
     pub tif: Tif,
     /// Reduce-only flag.
     pub reduce_only: bool,
-    /// Optional OCO partner `clOrdId` (`0` if none).
+    /// Shared OCO group identifier across linked trigger legs (`0` if none).
+    /// Manually cancelling one leg does not cancel the other leg.
     pub oco: u64,
 }
 
@@ -175,7 +176,8 @@ pub enum SbeOeMessage {
         tif: u8,
         /// Reduce-only flag.
         reduce_only: bool,
-        /// OCO partner `clOrdId` (`0` if none).
+        /// Shared OCO group identifier across linked trigger legs (`0` if none).
+        /// Manually cancelling one leg does not cancel the other leg.
         oco: u64,
     },
     /// Template `106`: Cancel conditional trigger request.
@@ -393,7 +395,7 @@ pub enum SbeOeMessage {
         tif: u8,
         /// Reduce-only flag.
         reduce_only: bool,
-        /// OCO partner `clOrdId`.
+        /// Shared OCO group identifier across linked trigger legs (`0` if none).
         oco: u64,
     },
     /// Template `126`: Conditional trigger rejected.

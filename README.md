@@ -23,6 +23,7 @@ The target Xynthex server version is pinned in [`XYNTHEX_VERSION`](./XYNTHEX_VER
 
 | `xynthex-rs` | Xynthex Server | OpenAPI | SBE Schema | FIX 4.4 |
 |---|---|---|---|---|
+| `0.8.x` | `1.2.61` | `1.2.61` (24 trading + 11 auth paths + composite trading) | `22617` v4 / FIXP `2748` v0 | `FIX.4.4` + `q`/`r`/`20021` |
 | `0.7.x` | `1.2.61` | `1.2.61` (24 trading + 11 auth paths) | `22617` v4 / FIXP `2748` v0 | `FIX.4.4` + `q`/`r`/`20021` |
 | `0.6.x` | `1.2.37` | `1.2.37` (24 paths) | `22617` v4 / FIXP `2748` v0 | `FIX.4.4` + `q`/`r`/`20021` |
 | `0.5.x` | `1.2.20` | `1.2.20` (24 paths) | `22617` v4 / FIXP `2748` v0 | `FIX.4.4` + `q`/`r`/`20021` |
@@ -73,6 +74,7 @@ flowchart LR
 |---|---|---|
 | `xynthex_rs` (`src/lib.rs`) | Crate root, re-exports (`AuthClient`, `bootstrap_guest`, `Error`, `Result`, `Ticks`, `Lots`, `SignedLots`, `CashQuanta`, `Dec128`, `ReasonCode`, `CancelReason`, `ExecInst`, `MassCancelScope`, `MassCancelSide`, `MassCancelOutcome`, `ClientConfig`) | `#![forbid(unsafe_code)]` |
 | `xynthex_rs::auth` (`src/auth.rs`) | Async `AuthClient`, `bootstrap_guest`, `GuestBootstrapOptions`, `GuestSession`, and typed `/auth/*` request/response models with secret redaction | `#![forbid(unsafe_code)]` |
+| `xynthex_rs::trading` (`src/trading.rs`) | Pure close/TP-SL planners (`plan_close_position`, `plan_close_all`, `build_tp_sl_tickets`) and composite actions over REST (`RestTrading`, `RestClient`) and WebSocket (`WsTrading`) | `#![forbid(unsafe_code)]` |
 | `xynthex_rs::types` (`src/types.rs`) | Exact fixed-point units, unified S1 `ReasonCode` (`0..=34`), `CancelReason`, `ExecInst`, mass-cancel enums, serde string-integer helpers, and TLS connector | `#![forbid(unsafe_code)]` |
 | `xynthex_rs::error` (`src/error.rs`) | Typed `#[non_exhaustive]` `Error` enum (`thiserror`) and `Result<T>` alias | `#![forbid(unsafe_code)]` |
 | `xynthex_rs::rest` (`src/rest.rs`) | Async `RestClient` and typed request/response models for `/auth/config` and `/api/v1/*` (market data, account, positions, Greeks, orders, mass cancel, triggers, fills, session) | `#![forbid(unsafe_code)]` |
@@ -122,7 +124,7 @@ Or add `xynthex-rs` directly to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-xynthex-rs = "0.7"
+xynthex-rs = "0.8"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
 ```
 
@@ -150,6 +152,20 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
 | Revoke API key (`allow_self` guard) | `DELETE /auth/api-keys/{id}` | `AuthClient::revoke_api_key` |
 | Mint 15-minute web gateway token | `POST /auth/gateway-token` | `AuthClient::gateway_token` |
 | Place / replace / cancel orders | `POST`/`PUT`/`DELETE /api/v1/orders` | `RestClient` / `WsClient` / `FixClient` / `SbeOeClient` |
+| Plan single/all position closes (pure) | Local planner | `plan_close_position` / `plan_close_all` |
+| Plan TP/SL trigger tickets (pure) | Local planner | `build_tp_sl_tickets` |
+| Close single derivative position | `POST /api/v1/orders` / WS `newOrder` | `RestClient::close_position` / `RestTrading::close_position` / `WsTrading::close_position` |
+| Close all derivative positions | `POST /api/v1/orders` / WS `newOrder` | `RestClient::close_all_positions` / `RestTrading::close_all_positions` / `WsTrading::close_all_positions` |
+| Cancel all orders across all sessions | `DELETE /api/v1/orders` + `/{orderId}` / WS `massCancel` + `cancelOrder` | `RestClient::cancel_all_orders` / `RestTrading::cancel_all_orders` / `WsTrading::cancel_all_orders` |
+| Place TP/SL (1-leg or 2-leg OCO with rollback) | `POST /api/v1/triggers` / WS `placeTrigger` | `RestClient::place_tp_sl` / `RestTrading::place_tp_sl` / `WsTrading::place_tp_sl` |
+| Replace TP/SL triggers safely (place new first) | `POST` + `DELETE /api/v1/triggers` / WS `placeTrigger` + `cancelTrigger` | `RestClient::replace_triggers` / `RestTrading::replace_triggers` / `WsTrading::replace_triggers` |
+| Re-place lost trigger groups (opt-in only) | `POST /api/v1/triggers` / WS `placeTrigger` | `RestClient::place_triggers_again` / `RestTrading::place_triggers_again` / `WsTrading::place_triggers_again` |
+
+### Trigger and OCO Caveats
+
+- **Same-session trigger cancellation**: A conditional trigger can only be cancelled from the session that placed it (the REST session if placed via REST, or the WebSocket session that placed it).
+- **OCO manual cancellation**: `oco` is a shared group identifier across linked trigger legs (`0` if none). Manually cancelling one leg of an OCO pair does not cancel the other leg; only a firing leg causes the venue to cancel the rest of the OCO group.
+- **Opt-in trigger re-placement**: `place_triggers_again` is strictly opt-in and never runs automatically. Call it only on explicit user action.
 
 ## Quick Start
 
@@ -208,6 +224,78 @@ async fn main() -> xynthex_rs::Result<()> {
     .await;
 
     // Clean up: deletes the temporary guest account and revokes all of its keys.
+    let logout_result = session.auth.logout().await;
+    outcome?;
+    logout_result?;
+    Ok(())
+}
+```
+
+### 0b. Composite Trading Actions (`trading`)
+
+```rust,no_run
+use xynthex_rs::auth::{AccountRole, GuestBootstrapOptions, bootstrap_guest};
+use xynthex_rs::trading::{TpSlRequest, build_tp_sl_tickets};
+use xynthex_rs::types::{DEFAULT_REST_ORIGIN, SignedLots, Ticks, TriggerSource};
+
+#[tokio::main]
+async fn main() -> xynthex_rs::Result<()> {
+    let session = bootstrap_guest(
+        DEFAULT_REST_ORIGIN,
+        &GuestBootstrapOptions {
+            role: Some(AccountRole::Retail),
+            cancel_on_disconnect: Some(true),
+            cash: Some(10_000_000_000),
+            label: Some("composite-trading".to_owned()),
+            ..GuestBootstrapOptions::default()
+        },
+    )
+    .await?;
+
+    let outcome: xynthex_rs::Result<()> = async {
+        // Stateful REST trading helper with monotonic clOrdId allocation (starting at 1000).
+        let mut trading = session.rest.trading(1_000)?;
+
+        // 1. Place a 2-leg TP/SL OCO pair (automatically rolls back leg 1 if leg 2 is rejected).
+        let tp_sl = trading
+            .place_tp_sl(&TpSlRequest {
+                instrument: 1,
+                position_lots: SignedLots(10),
+                tp_level: Some(Ticks(11_000)),
+                sl_level: Some(Ticks(9_000)),
+                source: TriggerSource::Mark,
+                qty: None,
+                max_qty: None,
+            })
+            .await?;
+
+        // 2. Replace triggers safely: places new reduce-only triggers first, and cancels old
+        //    only if every new trigger is accepted.
+        let new_tickets = build_tp_sl_tickets(&TpSlRequest {
+            instrument: 1,
+            position_lots: SignedLots(10),
+            tp_level: Some(Ticks(11_500)),
+            sl_level: Some(Ticks(9_200)),
+            source: TriggerSource::Mark,
+            qty: None,
+            max_qty: None,
+        })?;
+        let old_ids: Vec<u64> = tp_sl.placed.iter().map(|p| p.cl_ord_id).collect();
+        let _replaced = trading.replace_triggers(&old_ids, &new_tickets).await?;
+
+        // 3. Opt-in explicit re-placement of trigger groups (never automatic).
+        let _re_placed = trading.place_triggers_again(&[new_tickets]).await?;
+
+        // 4. Cancel all open orders across own session (mass cancel) and other sessions (by orderId).
+        let _cancelled = trading.cancel_all_orders(None, false).await?;
+
+        // 5. Close a single position or all derivative positions (spot excluded; dust allowed).
+        let _closed_one = trading.close_position(1, false).await?;
+        let _closed_all = trading.close_all_positions(None, false).await?;
+        Ok(())
+    }
+    .await;
+
     let logout_result = session.auth.logout().await;
     outcome?;
     logout_result?;
@@ -469,6 +557,7 @@ xynthex-rs/
 ├── src/
 │   ├── lib.rs            # Crate root (#![forbid(unsafe_code)], #![deny(missing_docs)])
 │   ├── auth.rs           # Async AuthClient (/auth/*), bootstrap_guest, and account/API-key models
+│   ├── trading.rs        # Pure close/TP-SL planners and composite trading actions (REST + WS)
 │   ├── types.rs          # Exact fixed-point units, ReasonCode (0..=34), shared enums & TLS config
 │   ├── error.rs          # Typed #[non_exhaustive] Error enum (thiserror)
 │   ├── rest.rs           # Async REST client (/api/v1/* and /auth/config)

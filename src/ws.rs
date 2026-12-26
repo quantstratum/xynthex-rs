@@ -238,7 +238,8 @@ pub enum ClientMessage {
         tif: String,
         /// Reduce-only constraint flag.
         reduce_only: bool,
-        /// Optional OCO partner `clOrdId` (`0` if none).
+        /// Shared OCO group identifier across linked trigger legs (`0` if none).
+        /// Manually cancelling one leg does not cancel the other leg.
         #[serde(
             serialize_with = "str_num::serialize_u64",
             deserialize_with = "str_num::deserialize_u64"
@@ -421,7 +422,8 @@ pub struct PlaceTriggerParams {
     pub tif: Option<Tif>,
     /// Reduce-only flag.
     pub reduce_only: bool,
-    /// OCO partner `clOrdId` (`0` if none).
+    /// Shared OCO group identifier across linked trigger legs (`0` if none).
+    /// Manually cancelling one leg does not cancel the other leg.
     pub oco: u64,
 }
 
