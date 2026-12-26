@@ -72,10 +72,14 @@ pub enum Error {
     SbeCodec(String),
 
     /// FIXP session handshake or lifecycle rejection.
-    #[error("fixp session error (code {code}): {reason}")]
+    #[error("{}", format_fixp_reject(step, *code, *code_name, reason))]
     FixpReject {
+        /// FIXP handshake step that was rejected (for example `"Negotiate"` or `"Establish"`).
+        step: &'static str,
         /// FIXP reject or terminate code.
         code: u8,
+        /// Named FIXP enumeration variant for `code`, if known.
+        code_name: Option<&'static str>,
         /// Server-supplied reason string.
         reason: String,
     },
@@ -95,5 +99,17 @@ pub enum Error {
 impl From<tokio_tungstenite::tungstenite::Error> for Error {
     fn from(value: tokio_tungstenite::tungstenite::Error) -> Self {
         Self::WebSocket(Box::new(value))
+    }
+}
+
+fn format_fixp_reject(step: &str, code: u8, code_name: Option<&str>, reason: &str) -> String {
+    let detail = match code_name {
+        Some(name) => format!("{name}, code {code}"),
+        None => format!("code {code}"),
+    };
+    if reason.is_empty() {
+        format!("fixp {step} rejected ({detail})")
+    } else {
+        format!("fixp {step} rejected ({detail}): {reason}")
     }
 }

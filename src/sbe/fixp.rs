@@ -36,6 +36,34 @@ impl FlowType {
     }
 }
 
+/// Returns the FIXP `NegotiationRejectCode` name for `code`, or `None` if unknown.
+#[must_use]
+#[inline]
+pub const fn negotiation_reject_code_name(code: u8) -> Option<&'static str> {
+    match code {
+        0 => Some("Credentials"),
+        1 => Some("FlowTypeNotSupported"),
+        2 => Some("DuplicateId"),
+        3 => Some("Unspecified"),
+        _ => None,
+    }
+}
+
+/// Returns the FIXP `EstablishmentRejectCode` name for `code`, or `None` if unknown.
+#[must_use]
+#[inline]
+pub const fn establishment_reject_code_name(code: u8) -> Option<&'static str> {
+    match code {
+        0 => Some("Unnegotiated"),
+        1 => Some("AlreadyEstablished"),
+        2 => Some("SessionBlocked"),
+        3 => Some("KeepaliveInterval"),
+        4 => Some("Credentials"),
+        5 => Some("Unspecified"),
+        _ => None,
+    }
+}
+
 /// All 17 FIXP session templates (Schema `2748`, Version `0`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FixpMessage {
@@ -731,5 +759,30 @@ mod tests {
             let decoded = FixpMessage::decode(&raw).unwrap();
             assert_eq!(decoded, msg);
         }
+    }
+
+    #[test]
+    fn fixp_reject_code_names_cover_both_enumerations_and_unknown_codes() {
+        assert_eq!(negotiation_reject_code_name(0), Some("Credentials"));
+        assert_eq!(
+            negotiation_reject_code_name(1),
+            Some("FlowTypeNotSupported")
+        );
+        assert_eq!(negotiation_reject_code_name(2), Some("DuplicateId"));
+        assert_eq!(negotiation_reject_code_name(3), Some("Unspecified"));
+        assert_eq!(negotiation_reject_code_name(4), None);
+        assert_eq!(negotiation_reject_code_name(99), None);
+
+        assert_eq!(establishment_reject_code_name(0), Some("Unnegotiated"));
+        assert_eq!(
+            establishment_reject_code_name(1),
+            Some("AlreadyEstablished")
+        );
+        assert_eq!(establishment_reject_code_name(2), Some("SessionBlocked"));
+        assert_eq!(establishment_reject_code_name(3), Some("KeepaliveInterval"));
+        assert_eq!(establishment_reject_code_name(4), Some("Credentials"));
+        assert_eq!(establishment_reject_code_name(5), Some("Unspecified"));
+        assert_eq!(establishment_reject_code_name(6), None);
+        assert_eq!(establishment_reject_code_name(255), None);
     }
 }

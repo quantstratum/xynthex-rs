@@ -3,7 +3,7 @@
 [![License](https://img.shields.io/badge/license-MIT-blue)](./LICENSE)
 [![Crates.io](https://img.shields.io/crates/v/xynthex-rs)](https://crates.io/crates/xynthex-rs)
 [![Release](https://img.shields.io/github/v/release/quantstratum/xynthex-rs)](https://github.com/quantstratum/xynthex-rs/releases)
-[![Xynthex Server](https://img.shields.io/badge/xynthex%20server-v1.2.61-purple)](https://github.com/quantstratum/xynthex/releases/tag/v1.2.61)
+[![Xynthex Server](https://img.shields.io/badge/xynthex%20server-v1.2.62-purple)](https://github.com/quantstratum/xynthex/releases/tag/v1.2.62)
 [![Rust](https://img.shields.io/badge/rust-1.100.1%2B-orange.svg)](./rust-toolchain.toml)
 [![Stars](https://img.shields.io/github/stars/quantstratum/xynthex-rs.svg)](https://github.com/quantstratum/xynthex-rs/stargazers)
 [![Issues](https://img.shields.io/github/issues/quantstratum/xynthex-rs.svg)](https://github.com/quantstratum/xynthex-rs/issues)
@@ -23,7 +23,7 @@ The target Xynthex server version is pinned in [`XYNTHEX_VERSION`](./XYNTHEX_VER
 
 | `xynthex-rs` | Xynthex Server | OpenAPI | SBE Schema | FIX 4.4 |
 |---|---|---|---|---|
-| `0.8.x` | `1.2.61` | `1.2.61` (24 trading + 11 auth paths + composite trading) | `22617` v4 / FIXP `2748` v0 | `FIX.4.4` + `q`/`r`/`20021` |
+| `0.8.x` | `1.2.62` | `1.2.62` (24 trading + 11 auth paths + composite trading) | `22617` v4 / FIXP `2748` v0 | `FIX.4.4` + `q`/`r`/`20021` |
 | `0.7.x` | `1.2.61` | `1.2.61` (24 trading + 11 auth paths) | `22617` v4 / FIXP `2748` v0 | `FIX.4.4` + `q`/`r`/`20021` |
 | `0.6.x` | `1.2.37` | `1.2.37` (24 paths) | `22617` v4 / FIXP `2748` v0 | `FIX.4.4` + `q`/`r`/`20021` |
 | `0.5.x` | `1.2.20` | `1.2.20` (24 paths) | `22617` v4 / FIXP `2748` v0 | `FIX.4.4` + `q`/`r`/`20021` |
@@ -347,6 +347,8 @@ async fn main() -> xynthex_rs::Result<()> {
 ```
 
 ### 2. WebSocket (`WsClient`)
+
+The venue closes any WebSocket connection that does not answer server `Ping` frames with `Pong` within three heartbeat intervals (`HeartbeatTimeout`, where the interval is announced in `welcome.heartbeatMs`). `WsClient` spawns an internal background reader task on connect that continuously reads frames, automatically replies to every `Ping` with `Pong` even while the application is not calling `next_message()`, queues decoded `ServerMessage` frames for `next_message()`, and marks the session closed immediately if the peer closes the connection so subsequent sends return `Error::ConnectionClosed`.
 
 ```rust,no_run
 use xynthex_rs::types::{
