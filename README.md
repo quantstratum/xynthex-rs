@@ -156,7 +156,7 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
 | Place / replace / cancel orders | `POST`/`PUT`/`DELETE /api/v1/orders` | `RestClient` / `WsClient` / `FixClient` / `SbeOeClient` |
 | Plan single/all position closes (pure) | Local planner | `plan_close_position` / `plan_close_all` |
 | Plan TP/SL trigger tickets (pure) | Local planner | `build_tp_sl_tickets` |
-| Close single derivative position | `POST /api/v1/orders` / WS `newOrder` | `RestClient::close_position` / `RestTrading::close_position` / `WsTrading::close_position` |
+| Close single derivative position | `POST /api/v1/orders` / WS `newOrder` | `RestClient::close_position` / `RestTrading::close_position` (`close_position_leg`) / `WsTrading::close_position` (`close_position_leg`) |
 | Close all derivative positions | `POST /api/v1/orders` / WS `newOrder` | `RestClient::close_all_positions` / `RestTrading::close_all_positions` / `WsTrading::close_all_positions` |
 | Cancel all orders across all sessions | `DELETE /api/v1/orders` + `/{orderId}` / WS `massCancel` + `cancelOrder` | `RestClient::cancel_all_orders` / `RestTrading::cancel_all_orders` / `WsTrading::cancel_all_orders` |
 | Place TP/SL (1-leg or 2-leg OCO with rollback) | `POST /api/v1/triggers` / WS `placeTrigger` | `RestClient::place_tp_sl` / `RestTrading::place_tp_sl` / `WsTrading::place_tp_sl` |
@@ -599,6 +599,8 @@ xynthex-rs/
 ## Hedge Mode
 
 Xynthex `1.2.76` adds hedge mode across REST, WebSocket, FIX 4.4 (`PositionEffect (77)`), and SBE schema `22617` v5 (`ExecInst` bits `0x04`/`0x08` and `positionSide`). In hedge mode an account can hold separate long and short legs on the same derivative instrument; every derivative order and trigger names its leg via `PositionSide::Long` or `PositionSide::Short`.
+
+When closing a single instrument in hedge mode via `RestTrading::close_position`, `RestTrading::close_position_leg(..., None, ...)`, `RestClient::close_position` (with `position_side: None`), or `WsTrading::close_position_leg(..., None, ...)`: if both legs are open, the call returns `Error::InvalidConfig` naming the instrument and asking for `position_side`, and sends no order. Pass `Some(PositionSide::Long)` or `Some(PositionSide::Short)` to close a specific leg, or use `close_all_positions` to close both legs intentionally. When only one leg is open (or in one-way mode), omitting `position_side` closes that leg directly.
 
 ```rust,no_run
 use xynthex_rs::rest::{NewOrderBody, RestClient};

@@ -1424,7 +1424,200 @@ fn hedge_mode_planner_handles_both_legs_of_same_instrument_and_tp_sl_position_si
 }
 
 #[tokio::test]
-async fn rest_trading_close_position_in_hedge_mode_propagates_position_side_for_both_legs() {
+async fn rest_hedge_mode_close_position_rejects_ambiguous_legs_and_sends_no_order() {
+    let posted_orders = Arc::new(AtomicUsize::new(0));
+    let posted_srv = Arc::clone(&posted_orders);
+
+    // Expect 2x (GET positions + GET instruments) for RestClient::close_position and RestTrading::close_position,
+    // and ZERO POST /api/v1/orders requests.
+    let (base, recorded, handle) = spawn_http_router(4, move |method, path, _body| {
+        if method == "GET" && path.starts_with("/api/v1/positions") {
+            let ans = json!({
+                "seq": "20", "t": "2000",
+                "positions": [
+                    {"positionId": "1:long", "instrument": 1, "positionSide": "long", "lots": "3", "basis": "300", "realised": "0", "fees": "0", "funding": "0"},
+                    {"positionId": "1:short", "instrument": 1, "positionSide": "short", "lots": "-2", "basis": "-200", "realised": "0", "fees": "0", "funding": "0"}
+                ],
+                "next": null
+            });
+            ("200 OK", ans.to_string())
+        } else if method == "GET" && path.starts_with("/api/v1/instruments") {
+            ("200 OK", sample_instruments_json())
+        } else if method == "POST" && path == "/api/v1/orders" {
+            posted_srv.fetch_add(1, Ordering::SeqCst);
+            panic!("no order must be sent when both hedge legs are open and position_side is None");
+        } else {
+            panic!("unexpected request: {method} {path}");
+        }
+    })
+    .await;
+
+    let client = RestClient::new(base, Some("tok")).unwrap();
+
+    // 1) RestClient::close_position with position_side: None
+    let err = client
+        .close_position(
+            1,
+            &CloseOptions {
+                split_oversize: false,
+                start_cl_ord_id: Some(700),
+                position_side: None,
+            },
+        )
+        .await
+        .unwrap_err();
+    match err {
+        Error::InvalidConfig(msg) => {
+            assert!(
+                msg.contains("XYZ-PERP"),
+                "error must name instrument: {msg}"
+            );
+            assert!(
+                msg.contains("position_side"),
+                "error must ask for position_side: {msg}"
+            );
+        }
+        other => panic!("expected Error::InvalidConfig, got {other:?}"),
+    }
+
+    // 2) RestTrading::close_position (delegates to close_position_leg(..., None, ...))
+    let mut trading = client.trading(710).unwrap();
+    let err2 = trading.close_position(1, false).await.unwrap_err();
+    match err2 {
+        Error::InvalidConfig(msg) => {
+            assert!(
+                msg.contains("XYZ-PERP"),
+                "error must name instrument: {msg}"
+            );
+            assert!(
+                msg.contains("position_side"),
+                "error must ask for position_side: {msg}"
+            );
+        }
+        other => panic!("expected Error::InvalidConfig, got {other:?}"),
+    }
+
+    handle.await.unwrap();
+    assert_eq!(posted_orders.load(Ordering::SeqCst), 0);
+    assert_eq!(recorded.lock().unwrap().len(), 4);
+}
+
+#[tokio::test]
+async fn rest_hedge_mode_close_position_named_leg_closes_only_that_leg() {
+    use xynthex_rs::PositionSide;
+
+    let posted_bodies: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let posted_srv = Arc::clone(&posted_bodies);
+
+    // 1x GET positions + 1x GET instruments + 1x POST order (long leg only; short stays at 2)
+    let (base, _recorded, handle) = spawn_http_router(3, move |method, path, body| {
+        if method == "GET" && path.starts_with("/api/v1/positions") {
+            let ans = json!({
+                "seq": "20", "t": "2000",
+                "positions": [
+                    {"positionId": "1:long", "instrument": 1, "positionSide": "long", "lots": "3", "basis": "300", "realised": "0", "fees": "0", "funding": "0"},
+                    {"positionId": "1:short", "instrument": 1, "positionSide": "short", "lots": "-2", "basis": "-200", "realised": "0", "fees": "0", "funding": "0"}
+                ],
+                "next": null
+            });
+            ("200 OK", ans.to_string())
+        } else if method == "GET" && path.starts_with("/api/v1/instruments") {
+            ("200 OK", sample_instruments_json())
+        } else if method == "POST" && path == "/api/v1/orders" {
+            let parsed: Value = serde_json::from_str(body).unwrap();
+            let cl = parsed["clOrdId"].as_str().unwrap().to_owned();
+            posted_srv.lock().unwrap().push(parsed);
+            (
+                "200 OK",
+                json!({"outcome": "accepted", "orderId": "900", "clOrdId": cl, "reports": []})
+                    .to_string(),
+            )
+        } else {
+            panic!("unexpected request: {method} {path}");
+        }
+    })
+    .await;
+
+    let client = RestClient::new(base, Some("tok")).unwrap();
+    let mut trading = client.trading(720).unwrap();
+    let res = trading
+        .close_position_leg(1, Some(PositionSide::Long), false)
+        .await
+        .unwrap();
+    handle.await.unwrap();
+
+    assert!(res.skipped.is_none());
+    assert!(res.failures.is_empty());
+    assert_eq!(res.sent.len(), 1);
+    assert_eq!(res.sent[0].ticket.side, Side::Sell);
+    assert_eq!(res.sent[0].ticket.qty, Lots(3));
+    assert_eq!(res.sent[0].ticket.position_side, Some(PositionSide::Long));
+
+    let bodies = posted_bodies.lock().unwrap();
+    assert_eq!(bodies.len(), 1);
+    assert_eq!(bodies[0]["side"], "sell");
+    assert_eq!(bodies[0]["qty"], "3");
+    assert_eq!(bodies[0]["positionSide"], "long");
+    assert_eq!(bodies[0]["reduceOnly"], true);
+}
+
+#[tokio::test]
+async fn rest_hedge_mode_close_position_without_leg_closes_when_only_one_leg_open() {
+    use xynthex_rs::PositionSide;
+
+    let posted_bodies: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let posted_srv = Arc::clone(&posted_bodies);
+
+    // 1x GET positions (only short -2 open; long is 0) + 1x GET instruments + 1x POST order
+    let (base, _recorded, handle) = spawn_http_router(3, move |method, path, body| {
+        if method == "GET" && path.starts_with("/api/v1/positions") {
+            let ans = json!({
+                "seq": "21", "t": "2100",
+                "positions": [
+                    {"positionId": "1:long", "instrument": 1, "positionSide": "long", "lots": "0", "basis": "0", "realised": "0", "fees": "0", "funding": "0"},
+                    {"positionId": "1:short", "instrument": 1, "positionSide": "short", "lots": "-2", "basis": "-200", "realised": "0", "fees": "0", "funding": "0"}
+                ],
+                "next": null
+            });
+            ("200 OK", ans.to_string())
+        } else if method == "GET" && path.starts_with("/api/v1/instruments") {
+            ("200 OK", sample_instruments_json())
+        } else if method == "POST" && path == "/api/v1/orders" {
+            let parsed: Value = serde_json::from_str(body).unwrap();
+            let cl = parsed["clOrdId"].as_str().unwrap().to_owned();
+            posted_srv.lock().unwrap().push(parsed);
+            (
+                "200 OK",
+                json!({"outcome": "accepted", "orderId": "901", "clOrdId": cl, "reports": []})
+                    .to_string(),
+            )
+        } else {
+            panic!("unexpected request: {method} {path}");
+        }
+    })
+    .await;
+
+    let client = RestClient::new(base, Some("tok")).unwrap();
+    let mut trading = client.trading(730).unwrap();
+    let res = trading.close_position(1, false).await.unwrap();
+    handle.await.unwrap();
+
+    assert!(res.skipped.is_none());
+    assert!(res.failures.is_empty());
+    assert_eq!(res.sent.len(), 1);
+    assert_eq!(res.sent[0].ticket.side, Side::Buy);
+    assert_eq!(res.sent[0].ticket.qty, Lots(2));
+    assert_eq!(res.sent[0].ticket.position_side, Some(PositionSide::Short));
+
+    let bodies = posted_bodies.lock().unwrap();
+    assert_eq!(bodies.len(), 1);
+    assert_eq!(bodies[0]["side"], "buy");
+    assert_eq!(bodies[0]["qty"], "2");
+    assert_eq!(bodies[0]["positionSide"], "short");
+}
+
+#[tokio::test]
+async fn rest_hedge_mode_close_all_positions_closes_both_legs_on_purpose() {
     use xynthex_rs::PositionSide;
 
     let posted_bodies: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
@@ -1436,8 +1629,8 @@ async fn rest_trading_close_position_in_hedge_mode_propagates_position_side_for_
             let ans = json!({
                 "seq": "20", "t": "2000",
                 "positions": [
-                    {"positionId": "1:long", "instrument": 1, "positionSide": "long", "lots": "5", "basis": "500", "realised": "0", "fees": "0", "funding": "0"},
-                    {"positionId": "1:short", "instrument": 1, "positionSide": "short", "lots": "-3", "basis": "-300", "realised": "0", "fees": "0", "funding": "0"}
+                    {"positionId": "1:long", "instrument": 1, "positionSide": "long", "lots": "3", "basis": "300", "realised": "0", "fees": "0", "funding": "0"},
+                    {"positionId": "1:short", "instrument": 1, "positionSide": "short", "lots": "-2", "basis": "-200", "realised": "0", "fees": "0", "funding": "0"}
                 ],
                 "next": null
             });
@@ -1461,11 +1654,11 @@ async fn rest_trading_close_position_in_hedge_mode_propagates_position_side_for_
 
     let client = RestClient::new(base, Some("tok")).unwrap();
     let res = client
-        .close_position(
-            1,
+        .close_all_positions(
+            Some(1),
             &CloseOptions {
                 split_oversize: false,
-                start_cl_ord_id: Some(700),
+                start_cl_ord_id: Some(740),
                 position_side: None,
             },
         )
@@ -1480,7 +1673,113 @@ async fn rest_trading_close_position_in_hedge_mode_propagates_position_side_for_
     let bodies = posted_bodies.lock().unwrap();
     assert_eq!(bodies.len(), 2);
     assert_eq!(bodies[0]["side"], "sell");
+    assert_eq!(bodies[0]["qty"], "3");
     assert_eq!(bodies[0]["positionSide"], "long");
     assert_eq!(bodies[1]["side"], "buy");
+    assert_eq!(bodies[1]["qty"], "2");
     assert_eq!(bodies[1]["positionSide"], "short");
+}
+
+#[tokio::test]
+async fn ws_hedge_mode_close_position_leg_covers_ambiguous_named_and_single_leg() {
+    use xynthex_rs::PositionSide;
+
+    let (url, handle) = spawn_ws_server(|req| {
+        assert_eq!(req["type"], "newOrder");
+        assert_eq!(req["ordType"], "market");
+        assert_eq!(req["reduceOnly"], true);
+        let req_id = req["reqId"].as_str().unwrap();
+        let cl = req["clOrdId"].as_str().unwrap();
+        vec![json!({
+            "type": "orderAccepted",
+            "reqRef": req_id,
+            "orderId": "850",
+            "clOrdId": cl
+        })]
+    })
+    .await;
+
+    let instruments = vec![perp_limits(1, "XYZ-PERP", 1, 100)];
+    let both_legs = vec![
+        PositionInput {
+            instrument: 1,
+            lots: SignedLots(3),
+            position_side: Some(PositionSide::Long),
+        },
+        PositionInput {
+            instrument: 1,
+            lots: SignedLots(-2),
+            position_side: Some(PositionSide::Short),
+        },
+    ];
+    let single_short = vec![PositionInput {
+        instrument: 1,
+        lots: SignedLots(-2),
+        position_side: Some(PositionSide::Short),
+    }];
+
+    let mut ws = WsClient::connect(&url, "tok").await.unwrap();
+    {
+        let mut trading = ws.trading(1, 900).unwrap();
+
+        // 1) Both legs open + no leg named -> error naming instrument & position_side, NO order sent
+        let err = trading
+            .close_position_leg(&both_legs, &instruments, 1, None, false)
+            .await
+            .unwrap_err();
+        match err {
+            Error::InvalidConfig(msg) => {
+                assert!(
+                    msg.contains("XYZ-PERP"),
+                    "error must name instrument: {msg}"
+                );
+                assert!(
+                    msg.contains("position_side"),
+                    "error must ask for position_side: {msg}"
+                );
+            }
+            other => panic!("expected Error::InvalidConfig, got {other:?}"),
+        }
+
+        // 2) Same positions with Long leg named -> closes Long only (short stays at 2)
+        let res_long = trading
+            .close_position_leg(&both_legs, &instruments, 1, Some(PositionSide::Long), false)
+            .await
+            .unwrap();
+        assert!(res_long.skipped.is_none());
+        assert!(res_long.failures.is_empty());
+        assert_eq!(res_long.sent.len(), 1);
+        assert_eq!(res_long.sent[0].ticket.side, Side::Sell);
+        assert_eq!(res_long.sent[0].ticket.qty, Lots(3));
+        assert_eq!(
+            res_long.sent[0].ticket.position_side,
+            Some(PositionSide::Long)
+        );
+
+        // 3) Only one leg open + no leg named -> closes that leg
+        let res_single = trading
+            .close_position_leg(&single_short, &instruments, 1, None, false)
+            .await
+            .unwrap();
+        assert!(res_single.skipped.is_none());
+        assert!(res_single.failures.is_empty());
+        assert_eq!(res_single.sent.len(), 1);
+        assert_eq!(res_single.sent[0].ticket.side, Side::Buy);
+        assert_eq!(res_single.sent[0].ticket.qty, Lots(2));
+        assert_eq!(
+            res_single.sent[0].ticket.position_side,
+            Some(PositionSide::Short)
+        );
+    }
+
+    ws.close().await.unwrap();
+    let frames = handle.await.unwrap();
+    // Exactly 2 orders sent total (0 for ambiguous, 1 for named long, 1 for single short)
+    assert_eq!(frames.len(), 2);
+    assert_eq!(frames[0]["side"], "sell");
+    assert_eq!(frames[0]["qty"], "3");
+    assert_eq!(frames[0]["positionSide"], "long");
+    assert_eq!(frames[1]["side"], "buy");
+    assert_eq!(frames[1]["qty"], "2");
+    assert_eq!(frames[1]["positionSide"], "short");
 }
