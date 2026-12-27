@@ -48,4 +48,4 @@ pub use types::{
     CancelReason, CashQuanta, ClientConfig, Dec128, ExecInst, Lots, MassCancelOutcome,
     MassCancelScope, MassCancelSide, ReasonCode, SignedLots, Ticks,
 };
-pub use ws::DEFAULT_WS_MAX_QUEUE;
+pub use ws::{DEFAULT_WS_MAX_QUEUE, WsCloseInfo};

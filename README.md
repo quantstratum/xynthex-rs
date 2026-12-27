@@ -79,7 +79,7 @@ flowchart LR
 | `xynthex_rs::types` (`src/types.rs`) | Exact fixed-point units, unified S1 `ReasonCode` (`0..=34`), `CancelReason`, `ExecInst`, mass-cancel enums, serde string-integer helpers, and TLS connector | `#![forbid(unsafe_code)]` |
 | `xynthex_rs::error` (`src/error.rs`) | Typed `#[non_exhaustive]` `Error` enum (`thiserror`) and `Result<T>` alias | `#![forbid(unsafe_code)]` |
 | `xynthex_rs::rest` (`src/rest.rs`) | Async `RestClient` and typed request/response models for `/auth/config` and `/api/v1/*` (market data, account, positions, Greeks, orders, mass cancel, triggers, fills, session) | `#![forbid(unsafe_code)]` |
-| `xynthex_rs::ws` (`src/ws.rs`) | Async `WsClient`, `WsScope`, `NewOrderRequest`, `ClientMessage`, `ServerMessage`, and `PlaceTriggerParams` | `#![forbid(unsafe_code)]` |
+| `xynthex_rs::ws` (`src/ws.rs`) | Async `WsClient`, `WsCloseInfo`, `WsScope`, `NewOrderRequest`, `ClientMessage`, `ServerMessage`, and `PlaceTriggerParams` | `#![forbid(unsafe_code)]` |
 | `xynthex_rs::fix` (`src/fix.rs`) | Async `FixClient`, `FixMessage`, `FixMsgType`, SOH framing, `BodyLength` and `CheckSum` validation | `#![forbid(unsafe_code)]` |
 | `xynthex_rs::sbe::codec` (`src/sbe/codec.rs`) | 6-byte BE SOFH (`0xEB50`), 4-byte LE MD framing, 8-byte SBE header (`SCHEMA_VERSION_APP = 4`), and bounds-checked readers/writers | `#![forbid(unsafe_code)]` |
 | `xynthex_rs::sbe::fixp` (`src/sbe/fixp.rs`) | All 17 FIXP session templates (`schemaId = 2748`, `version = 0`) and `FlowType` | `#![forbid(unsafe_code)]` |
@@ -356,6 +356,8 @@ The venue closes any WebSocket connection that does not answer server `Ping` fra
 In the opposite direction, if a silent network cut stops data from arriving from the server without closing the TCP socket, the background reader enforces a liveness limit of three heartbeat intervals as announced by the server (`3 * welcome.heartbeatMs`; about 3 seconds with the current venue, which announces `1000 ms`, with a `15_000 ms` fallback only if `heartbeatMs` is absent or zero). Any incoming frame (including `Ping` or data) resets the timer. If nothing arrives within that limit, `WsClient` closes the connection and returns `Error::HeartbeatTimeout { limit_ms, .. }` on the next `next_message()` call and on every subsequent send.
 
 The queue of unread incoming messages is bounded to `DEFAULT_WS_MAX_QUEUE` (`4096`) messages by default, and can be configured with `WsClient::connect_with_max_queue(url, token, max_queue)`. If the application reads more slowly than messages arrive and a new message arrives while the queue is full, `WsClient` clears the unread queue, closes the WebSocket connection, and returns `Error::SlowConsumer { limit, .. }` on the next `next_message()` call and on every subsequent send. An application that reads continuously with `next_message()` will never hit this limit.
+
+When `next_message()` or a send returns `Error::ConnectionClosed`, call `ws.close_reason()` to inspect the `Option<WsCloseInfo>` (`code` and `reason`) sent by the server in its WebSocket `Close` frame (or `None` if the peer closed without a code/reason or dropped TCP without sending a `Close` frame). Do not reconnect automatically after close code `4003` (for example `NotAuthorized:revoked` or `NotAuthorized:expired`): that code indicates the token or API key is no longer valid, so reconnecting with the same credentials will fail.
 
 ```rust,no_run
 use xynthex_rs::types::{
