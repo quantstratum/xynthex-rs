@@ -16,7 +16,8 @@ use serde_json::Value;
 use tokio::net::TcpStream;
 use tokio::sync::{Mutex, Notify};
 use tokio::task::JoinHandle;
-use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::error::ProtocolError;
+use tokio_tungstenite::tungstenite::{Error as TungsteniteError, Message};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 
 use crate::error::{Error, Result};
@@ -478,6 +479,16 @@ impl ServerMessage {
     }
 }
 
+/// Close frame metadata received from the server when a WebSocket connection closes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct WsCloseInfo {
+    /// WebSocket close status code (for example `4003`).
+    pub code: u16,
+    /// UTF-8 close reason string sent by the server (for example `"NotAuthorized:revoked"`).
+    pub reason: String,
+}
+
 /// Parameters for [`WsClient::new_order`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NewOrderRequest {
@@ -597,6 +608,7 @@ pub struct WsClient {
     closed: Arc<AtomicBool>,
     slow_consumer: Arc<AtomicBool>,
     heartbeat_timeout_ms: Arc<AtomicU64>,
+    close_info: Arc<std::sync::Mutex<Option<WsCloseInfo>>>,
     max_queue: usize,
     liveness_limit_ms: u64,
     reader_task: Option<JoinHandle<()>>,
@@ -624,6 +636,7 @@ impl fmt::Debug for WsClient {
                 "heartbeat_timeout_ms",
                 &self.heartbeat_timeout_ms.load(Ordering::Acquire),
             )
+            .field("close_info", &self.close_reason())
             .finish_non_exhaustive()
     }
 }
@@ -680,6 +693,7 @@ impl WsClient {
         let closed = Arc::new(AtomicBool::new(false));
         let slow_consumer = Arc::new(AtomicBool::new(false));
         let heartbeat_timeout_ms = Arc::new(AtomicU64::new(0));
+        let close_info = Arc::new(std::sync::Mutex::new(None));
         let default_liveness_ms = DEFAULT_WS_HEARTBEAT_MS.saturating_mul(WS_LIVENESS_MULTIPLIER);
         let queue = Arc::new(Mutex::new(QueueState {
             items: VecDeque::new(),
@@ -693,6 +707,7 @@ impl WsClient {
         let reader_closed = Arc::clone(&closed);
         let reader_slow_consumer = Arc::clone(&slow_consumer);
         let reader_heartbeat_timeout_ms = Arc::clone(&heartbeat_timeout_ms);
+        let reader_close_info = Arc::clone(&close_info);
         let reader_queue = Arc::clone(&queue);
         let reader_notify = Arc::clone(&notify);
         let reader_task = tokio::spawn(async move {
@@ -757,7 +772,16 @@ impl WsClient {
                         }
                     }
                     Ok(Message::Pong(_) | Message::Frame(_)) => {}
-                    Ok(Message::Close(_)) => {
+                    Ok(Message::Close(maybe_frame)) => {
+                        if let Some(frame) = maybe_frame {
+                            let mut guard = reader_close_info
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            *guard = Some(WsCloseInfo {
+                                code: frame.code.into(),
+                                reason: frame.reason.to_string(),
+                            });
+                        }
                         reader_closed.store(true, Ordering::Release);
                         {
                             let mut state = reader_queue.lock().await;
@@ -783,6 +807,19 @@ impl WsClient {
                         {
                             return;
                         }
+                    }
+                    Err(
+                        TungsteniteError::ConnectionClosed
+                        | TungsteniteError::AlreadyClosed
+                        | TungsteniteError::Protocol(ProtocolError::ResetWithoutClosingHandshake),
+                    ) => {
+                        reader_closed.store(true, Ordering::Release);
+                        {
+                            let mut state = reader_queue.lock().await;
+                            state.closed = true;
+                        }
+                        reader_notify.notify_one();
+                        return;
                     }
                     Err(err) => {
                         reader_closed.store(true, Ordering::Release);
@@ -813,6 +850,7 @@ impl WsClient {
             closed,
             slow_consumer,
             heartbeat_timeout_ms,
+            close_info,
             max_queue,
             liveness_limit_ms: default_liveness_ms,
             reader_task: Some(reader_task),
@@ -858,6 +896,21 @@ impl WsClient {
     #[must_use]
     pub const fn liveness_timeout(&self) -> Duration {
         Duration::from_millis(self.liveness_limit_ms)
+    }
+
+    /// Returns the close code and reason sent by the server in a WebSocket
+    /// `Close` frame, if any.
+    ///
+    /// Returns `None` while the connection is open, if the server sent an empty
+    /// `Close` frame without a status code, or if the TCP connection was dropped
+    /// without a `Close` frame.
+    #[inline]
+    #[must_use]
+    pub fn close_reason(&self) -> Option<WsCloseInfo> {
+        self.close_info
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     fn closed_error(&self) -> Option<Error> {
@@ -1980,5 +2033,116 @@ mod tests {
             }
             other => panic!("expected Error::Api, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn ws_close_frame_with_code_and_reason_is_preserved() {
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::accept_async;
+        use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+        use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(sock).await.unwrap();
+            let hello = ws.next().await.unwrap().unwrap();
+            assert!(matches!(hello, Message::Text(_)));
+            ws.send(Message::Text(
+                r#"{"type":"welcome","protocol":1,"feed":1}"#.into(),
+            ))
+            .await
+            .unwrap();
+            ws.send(Message::Close(Some(CloseFrame {
+                code: CloseCode::from(4003),
+                reason: "NotAuthorized:revoked".into(),
+            })))
+            .await
+            .unwrap();
+        });
+
+        let url = format!("ws://{addr}/ws");
+        let mut client = WsClient::connect(&url, "tok.test").await.unwrap();
+        let err = client.next_message().await.unwrap_err();
+        server.await.unwrap();
+
+        assert!(
+            matches!(err, Error::ConnectionClosed),
+            "expected ConnectionClosed, got {err:?}"
+        );
+        let info = client
+            .close_reason()
+            .expect("expected close_reason to be populated");
+        assert_eq!(info.code, 4003);
+        assert_eq!(info.reason, "NotAuthorized:revoked");
+    }
+
+    #[tokio::test]
+    async fn ws_close_frame_without_payload_leaves_close_reason_none() {
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::accept_async;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(sock).await.unwrap();
+            let hello = ws.next().await.unwrap().unwrap();
+            assert!(matches!(hello, Message::Text(_)));
+            ws.send(Message::Text(
+                r#"{"type":"welcome","protocol":1,"feed":1}"#.into(),
+            ))
+            .await
+            .unwrap();
+            ws.send(Message::Close(None)).await.unwrap();
+        });
+
+        let url = format!("ws://{addr}/ws");
+        let mut client = WsClient::connect(&url, "tok.test").await.unwrap();
+        let err = client.next_message().await.unwrap_err();
+        server.await.unwrap();
+
+        assert!(
+            matches!(err, Error::ConnectionClosed),
+            "expected ConnectionClosed, got {err:?}"
+        );
+        assert_eq!(client.close_reason(), None);
+    }
+
+    #[tokio::test]
+    async fn ws_tcp_drop_without_close_frame_leaves_close_reason_none() {
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::accept_async;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(sock).await.unwrap();
+            let hello = ws.next().await.unwrap().unwrap();
+            assert!(matches!(hello, Message::Text(_)));
+            ws.send(Message::Text(
+                r#"{"type":"welcome","protocol":1,"feed":1}"#.into(),
+            ))
+            .await
+            .unwrap();
+            // Drop the socket without sending a WebSocket Close frame.
+            drop(ws);
+        });
+
+        let url = format!("ws://{addr}/ws");
+        let mut client = WsClient::connect(&url, "tok.test").await.unwrap();
+        let err = client.next_message().await.unwrap_err();
+        server.await.unwrap();
+
+        assert!(
+            matches!(err, Error::ConnectionClosed),
+            "expected ConnectionClosed, got {err:?}"
+        );
+        assert_eq!(client.close_reason(), None);
     }
 }

@@ -8,7 +8,6 @@ use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
-use xynthex_rs::Error;
 use xynthex_rs::auth::AuthClient;
 use xynthex_rs::rest::RestClient;
 use xynthex_rs::sbe::codec::{
@@ -17,6 +16,7 @@ use xynthex_rs::sbe::codec::{
 use xynthex_rs::sbe::fixp::FixpMessage;
 use xynthex_rs::sbe::md::{SbeMdMessage, decode_md_message};
 use xynthex_rs::sbe::oe::{SbeOeMessage, decode_oe_message};
+use xynthex_rs::{Error, WsCloseInfo};
 
 async fn spawn_single_http_response(
     status_line: &'static str,
@@ -285,4 +285,51 @@ fn client_sent_sbe_md_and_oe_variants_can_be_built_and_matched_with_dot_dot() {
             other => panic!("unexpected SBE-OE message: {other:?}"),
         }
     }
+}
+
+#[tokio::test]
+async fn ws_connection_closed_matches_without_fields_and_exposes_close_reason() {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::accept_async;
+    use tokio_tungstenite::tungstenite::Message;
+    use tokio_tungstenite::tungstenite::protocol::CloseFrame;
+    use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
+    use xynthex_rs::ws::WsClient;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+
+    let server = tokio::spawn(async move {
+        let (sock, _) = listener.accept().await.unwrap();
+        let mut ws = accept_async(sock).await.unwrap();
+        let hello = ws.next().await.unwrap().unwrap();
+        assert!(matches!(hello, Message::Text(_)));
+        ws.send(Message::Text(
+            r#"{"type":"welcome","protocol":1,"feed":1}"#.into(),
+        ))
+        .await
+        .unwrap();
+        ws.send(Message::Close(Some(CloseFrame {
+            code: CloseCode::from(4003),
+            reason: "NotAuthorized:expired".into(),
+        })))
+        .await
+        .unwrap();
+    });
+
+    let url = format!("ws://{addr}/ws");
+    let mut ws = WsClient::connect(&url, "tok.test").await.unwrap();
+    let err = ws.next_message().await.unwrap_err();
+    server.await.unwrap();
+
+    // Existing Error::ConnectionClosed match pattern with no fields must compile unchanged.
+    match err {
+        Error::ConnectionClosed => {}
+        other => panic!("expected Error::ConnectionClosed, got {other:?}"),
+    }
+
+    let info: WsCloseInfo = ws.close_reason().expect("expected WsCloseInfo");
+    let WsCloseInfo { code, reason, .. } = info;
+    assert_eq!(code, 4003);
+    assert_eq!(reason, "NotAuthorized:expired");
 }
