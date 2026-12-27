@@ -1236,12 +1236,23 @@ pub struct PositionAnswer {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ApiErrorReport {
+    #[serde(default)]
+    sub_code: Option<u16>,
+    #[serde(default)]
+    text: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
 struct ApiErrorBody {
     reason: String,
     #[serde(default)]
     param: Option<String>,
     #[serde(default)]
     detail: Option<String>,
+    #[serde(default)]
+    reports: Vec<ApiErrorReport>,
 }
 
 /// Async REST client for the Xynthex exchange (`/api/v1/*` and `/auth/config`).
@@ -1746,17 +1757,27 @@ impl RestClient {
         let status = resp.status();
         let body = resp.text().await?;
         if !status.is_success() {
-            let reason = serde_json::from_str::<ApiErrorBody>(&body)
-                .map(|e| match (e.param, e.detail) {
-                    (Some(p), Some(d)) => format!("{} (param: {p}, detail: {d})", e.reason),
-                    (Some(p), None) => format!("{} (param: {p})", e.reason),
-                    (None, Some(d)) => format!("{} (detail: {d})", e.reason),
-                    (None, None) => e.reason,
-                })
-                .unwrap_or(body);
+            let (reason, text, sub_code) = match serde_json::from_str::<ApiErrorBody>(&body) {
+                Ok(e) => {
+                    let reason = match (e.param, e.detail) {
+                        (Some(p), Some(d)) => format!("{} (param: {p}, detail: {d})", e.reason),
+                        (Some(p), None) => format!("{} (param: {p})", e.reason),
+                        (None, Some(d)) => format!("{} (detail: {d})", e.reason),
+                        (None, None) => e.reason,
+                    };
+                    let (text, sub_code) = match e.reports.into_iter().next() {
+                        Some(report) => (report.text.filter(|t| !t.is_empty()), report.sub_code),
+                        None => (None, None),
+                    };
+                    (reason, text, sub_code)
+                }
+                Err(_) => (body, None, None),
+            };
             return Err(Error::Api {
                 status: status.as_u16(),
                 reason,
+                text,
+                sub_code,
             });
         }
         let parsed = serde_json::from_str::<T>(&body)?;
@@ -1880,13 +1901,21 @@ mod tests {
         let (base, _handle) = spawn_mock_http("401 Unauthorized", body).await;
         let client = RestClient::new(base, None).unwrap();
         let err = client.run().await.unwrap_err();
-        match err {
-            Error::Api { status, reason } => {
-                assert_eq!(status, 401);
+        match &err {
+            Error::Api {
+                status,
+                reason,
+                text,
+                sub_code,
+            } => {
+                assert_eq!(*status, 401);
                 assert_eq!(reason, "NotAuthorized");
+                assert!(text.is_none());
+                assert!(sub_code.is_none());
             }
             other => panic!("expected Error::Api, got {other:?}"),
         }
+        assert_eq!(err.to_string(), "api error (status 401): NotAuthorized");
     }
 
     #[test]
@@ -1992,7 +2021,9 @@ mod tests {
             err,
             Error::Api {
                 status: 422,
-                ref reason
+                ref reason,
+                text: None,
+                sub_code: None,
             } if reason == "PostOnlyWouldCross"
         ));
 
@@ -2195,7 +2226,8 @@ mod tests {
             err,
             Error::Api {
                 status: 403,
-                ref reason
+                ref reason,
+                ..
             } if reason == "MissingScope"
         ));
 
@@ -2207,7 +2239,8 @@ mod tests {
             err,
             Error::Api {
                 status: 429,
-                ref reason
+                ref reason,
+                ..
             } if reason == "RateLimited"
         ));
     }
@@ -2385,7 +2418,8 @@ mod tests {
             err,
             Error::Api {
                 status: 404,
-                ref reason
+                ref reason,
+                ..
             } if reason == "UnknownPosition"
         ));
 
@@ -2419,7 +2453,8 @@ mod tests {
             err,
             Error::Api {
                 status: 400,
-                ref reason
+                ref reason,
+                ..
             } if reason == "Unsupported (param: limit, detail: 1 to 1000)"
         ));
     }
@@ -2531,7 +2566,8 @@ mod tests {
             err,
             Error::Api {
                 status: 404,
-                ref reason
+                ref reason,
+                ..
             } if reason == "UnknownRun"
         ));
 
@@ -2622,5 +2658,92 @@ mod tests {
         let acct: AccountAnswer = serde_json::from_str(without_closed).unwrap();
         let coll = acct.collateral.expect("collateral present");
         assert_eq!(coll.closed, None);
+    }
+
+    #[tokio::test]
+    async fn rest_client_surfaces_book_refused_report_text_and_sub_code() {
+        let sample_order = NewOrderBody {
+            cl_ord_id: 4001,
+            instrument: Some(1),
+            symbol: None,
+            side: Side::Buy,
+            qty: Lots(10),
+            ord_type: OrderType::Limit,
+            price: Some(Ticks(10_000)),
+            tif: Some(Tif::Ioc),
+            post_only: false,
+            reduce_only: false,
+        };
+
+        // 422 with BookRefused, reports[0].text = "InsufficientLiquidity", subCode = 13
+        let body_liq = r#"{"outcome":"rejected","reason":"BookRefused","reports":[{"type":"orderRejected","reason":"BookRefused","subCode":13,"text":"InsufficientLiquidity"}]}"#;
+        let (base, _) = spawn_mock_http("422 Unprocessable Entity", body_liq).await;
+        let client = RestClient::new(base, Some("tok")).unwrap();
+        let err = client.place_order(&sample_order).await.unwrap_err();
+        match &err {
+            Error::Api {
+                status,
+                reason,
+                text,
+                sub_code,
+            } => {
+                assert_eq!(*status, 422);
+                assert_eq!(reason, "BookRefused");
+                assert_eq!(text.as_deref(), Some("InsufficientLiquidity"));
+                assert_eq!(*sub_code, Some(13));
+            }
+            other => panic!("expected Error::Api, got {other:?}"),
+        }
+        assert!(err.to_string().contains("InsufficientLiquidity"));
+        assert_eq!(
+            err.to_string(),
+            "api error (status 422): BookRefused (InsufficientLiquidity)"
+        );
+
+        // 422 with BookRefused, reports[0].text = "SelfTradePrevention", subCode = 14
+        let body_stp = r#"{"outcome":"rejected","reason":"BookRefused","reports":[{"type":"orderRejected","reason":"BookRefused","subCode":14,"text":"SelfTradePrevention"}]}"#;
+        let (base, _) = spawn_mock_http("422 Unprocessable Entity", body_stp).await;
+        let client = RestClient::new(base, Some("tok")).unwrap();
+        let err = client.place_order(&sample_order).await.unwrap_err();
+        match &err {
+            Error::Api {
+                status,
+                reason,
+                text,
+                sub_code,
+            } => {
+                assert_eq!(*status, 422);
+                assert_eq!(reason, "BookRefused");
+                assert_eq!(text.as_deref(), Some("SelfTradePrevention"));
+                assert_eq!(*sub_code, Some(14));
+            }
+            other => panic!("expected Error::Api, got {other:?}"),
+        }
+        assert!(err.to_string().contains("SelfTradePrevention"));
+        assert_eq!(
+            err.to_string(),
+            "api error (status 422): BookRefused (SelfTradePrevention)"
+        );
+
+        // Error body without reports
+        let body_no_reports = r#"{"reason":"InvalidOrder"}"#;
+        let (base, _) = spawn_mock_http("400 Bad Request", body_no_reports).await;
+        let client = RestClient::new(base, Some("tok")).unwrap();
+        let err = client.place_order(&sample_order).await.unwrap_err();
+        match &err {
+            Error::Api {
+                status,
+                reason,
+                text,
+                sub_code,
+            } => {
+                assert_eq!(*status, 400);
+                assert_eq!(reason, "InvalidOrder");
+                assert!(text.is_none());
+                assert!(sub_code.is_none());
+            }
+            other => panic!("expected Error::Api, got {other:?}"),
+        }
+        assert_eq!(err.to_string(), "api error (status 400): InvalidOrder");
     }
 }

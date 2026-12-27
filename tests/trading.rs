@@ -1285,7 +1285,7 @@ async fn rest_trading_read_retry_exhausted_preserves_503_and_reason() {
         "expected at least 2 attempts before retry budget exhausted"
     );
     match err {
-        Error::Api { status, reason } => {
+        Error::Api { status, reason, .. } => {
             assert_eq!(status, 503);
             assert_eq!(reason, "IngressFull:hub");
         }

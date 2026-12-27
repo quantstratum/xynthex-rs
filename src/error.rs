@@ -24,12 +24,16 @@ pub enum Error {
     Http(#[from] reqwest::Error),
 
     /// HTTP error response returned by the Xynthex REST gateway.
-    #[error("api error (status {status}): {reason}")]
+    #[error("{}", format_api_error(*status, reason, text.as_deref()))]
     Api {
         /// HTTP status code.
         status: u16,
         /// Server reason string or response body.
         reason: String,
+        /// Optional book rejection detail text (for example from `reports[0].text`).
+        text: Option<String>,
+        /// Optional numeric book rejection sub-code (for example from `reports[0].subCode`).
+        sub_code: Option<u16>,
     },
 
     /// HTTP error response returned by the Xynthex account and auth API (`/auth/*`).
@@ -114,6 +118,13 @@ pub enum Error {
 impl From<tokio_tungstenite::tungstenite::Error> for Error {
     fn from(value: tokio_tungstenite::tungstenite::Error) -> Self {
         Self::WebSocket(Box::new(value))
+    }
+}
+
+fn format_api_error(status: u16, reason: &str, text: Option<&str>) -> String {
+    match text {
+        Some(t) if !t.is_empty() => format!("api error (status {status}): {reason} ({t})"),
+        _ => format!("api error (status {status}): {reason}"),
     }
 }
 

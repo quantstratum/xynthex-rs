@@ -792,6 +792,8 @@ impl WsClient {
             ServerMessage::Error(e) => Err(Error::Api {
                 status: 400,
                 reason: e.to_string(),
+                text: None,
+                sub_code: None,
             }),
             other => Err(Error::InvalidConfig(format!(
                 "expected welcome frame after hello, got {other:?}"
