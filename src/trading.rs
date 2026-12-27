@@ -638,6 +638,49 @@ pub fn plan_close_all(
     plan
 }
 
+fn plan_close_position_leg(
+    positions: &[PositionInput],
+    meta: Option<&InstrumentLimits>,
+    instrument: u32,
+    position_side: Option<PositionSide>,
+    split_oversize: bool,
+) -> Result<ClosePositionPlan> {
+    let matching: Vec<&PositionInput> = positions
+        .iter()
+        .filter(|p| {
+            p.instrument == instrument
+                && (position_side.is_none() || p.position_side == position_side)
+        })
+        .collect();
+
+    let open_matching: Vec<&PositionInput> = matching
+        .iter()
+        .copied()
+        .filter(|p| p.lots.as_i64() != 0)
+        .collect();
+
+    if position_side.is_none() && open_matching.len() > 1 {
+        let label = match meta {
+            Some(m) if !m.symbol.is_empty() => format!("{} ({instrument})", m.symbol),
+            _ => instrument.to_string(),
+        };
+        return Err(Error::InvalidConfig(format!(
+            "multiple hedge legs open for instrument {label}; specify position_side"
+        )));
+    }
+
+    if let Some(&only_open) = open_matching.first() {
+        return Ok(plan_close_position(only_open, meta, split_oversize));
+    }
+
+    let flat = matching.first().copied().copied().unwrap_or(PositionInput {
+        instrument,
+        lots: SignedLots(0),
+        position_side,
+    });
+    Ok(plan_close_position(&flat, meta, split_oversize))
+}
+
 /// Builds 1 or 2 reduce-only market child [`TriggerTicket`]s for a TP/SL request.
 ///
 /// Ordering: TP ticket first (if `tp_level` is `Some`), followed by SL ticket (if
@@ -867,11 +910,18 @@ impl<'a> RestTrading<'a> {
     /// plans via [`plan_close_position`], and submits `POST /api/v1/orders` with
     /// `ordType = "market"`, `price = None`, `tif = None`, and `reduceOnly = true`.
     ///
+    /// In hedge mode, if both long and short legs are open for `instrument`, this
+    /// method returns [`Error::InvalidConfig`] without sending any order. Use
+    /// [`Self::close_position_leg`] to name the leg to close, or
+    /// [`Self::close_all_positions`] to close both legs intentionally. When only
+    /// one leg is open (or in one-way mode), that position is closed directly.
+    ///
     /// # Errors
     ///
-    /// Returns [`Error::Http`], [`Error::Api`], [`Error::Json`], or [`Error::Overflow`]
-    /// if fetching state or allocating IDs fails. Individual order rejections are
-    /// recorded in [`ClosePositionResult::failures`].
+    /// Returns [`Error::InvalidConfig`] if multiple hedge legs are open for
+    /// `instrument`, or [`Error::Http`], [`Error::Api`], [`Error::Json`], or
+    /// [`Error::Overflow`] if fetching state or allocating IDs fails. Individual
+    /// order rejections are recorded in [`ClosePositionResult::failures`].
     pub async fn close_position(
         &mut self,
         instrument: u32,
@@ -884,14 +934,18 @@ impl<'a> RestTrading<'a> {
     /// Closes a specific `(instrument, position_side)` leg via reduce-only market order(s).
     ///
     /// When `position_side` is `Some(leg)`, matches only that hedge-mode leg.
-    /// When `position_side` is `None`, closes all open rows matching `instrument`
-    /// (one net position in one-way mode, or both legs in hedge mode).
+    /// When `position_side` is `None`, closes the open position if only one leg is
+    /// open (or in one-way mode); if both hedge legs are open for `instrument`,
+    /// returns [`Error::InvalidConfig`] without sending any order. Use
+    /// [`Self::close_all_positions`] to close both legs intentionally.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Http`], [`Error::Api`], [`Error::Json`], or [`Error::Overflow`]
-    /// if fetching state or allocating IDs fails. Individual order rejections are
-    /// recorded in [`ClosePositionResult::failures`].
+    /// Returns [`Error::InvalidConfig`] if `position_side` is `None` and multiple
+    /// hedge legs are open for `instrument`, or [`Error::Http`], [`Error::Api`],
+    /// [`Error::Json`], or [`Error::Overflow`] if fetching state or allocating IDs
+    /// fails. Individual order rejections are recorded in
+    /// [`ClosePositionResult::failures`].
     pub async fn close_position_leg(
         &mut self,
         instrument: u32,
@@ -907,64 +961,35 @@ impl<'a> RestTrading<'a> {
             .retry_read(|| self.rest.instruments(Some("active")))
             .await?;
 
-        let matching: Vec<PositionInput> = pos_ans
-            .positions
-            .iter()
-            .filter(|p| {
-                p.instrument == instrument
-                    && (position_side.is_none() || p.position_side == position_side)
-            })
-            .map(PositionInput::from)
-            .collect();
+        let positions: Vec<PositionInput> =
+            pos_ans.positions.iter().map(PositionInput::from).collect();
         let meta = inst_ans
             .instruments
             .iter()
             .find(|i| i.instrument == instrument)
             .map(InstrumentLimits::from);
 
-        if matching.is_empty() {
-            let flat = PositionInput {
-                instrument,
-                lots: SignedLots(0),
-                position_side,
-            };
-            return match plan_close_position(&flat, meta.as_ref(), split_oversize) {
-                ClosePositionPlan::Skipped(skip) => Ok(ClosePositionResult {
-                    sent: Vec::new(),
-                    skipped: Some(skip),
-                    failures: Vec::new(),
-                }),
-                ClosePositionPlan::Orders(_) => Ok(ClosePositionResult::default()),
-            };
-        }
-
-        let mut all_tickets = Vec::new();
-        let mut first_skipped = None;
-        for pos in &matching {
-            match plan_close_position(pos, meta.as_ref(), split_oversize) {
-                ClosePositionPlan::Orders(mut tickets) => all_tickets.append(&mut tickets),
-                ClosePositionPlan::Skipped(skip) => {
-                    if first_skipped.is_none() {
-                        first_skipped = Some(skip);
-                    }
-                }
+        match plan_close_position_leg(
+            &positions,
+            meta.as_ref(),
+            instrument,
+            position_side,
+            split_oversize,
+        )? {
+            ClosePositionPlan::Skipped(skip) => Ok(ClosePositionResult {
+                sent: Vec::new(),
+                skipped: Some(skip),
+                failures: Vec::new(),
+            }),
+            ClosePositionPlan::Orders(tickets) => {
+                let (sent, failures) = self.submit_close_tickets(&tickets).await?;
+                Ok(ClosePositionResult {
+                    sent,
+                    skipped: None,
+                    failures,
+                })
             }
         }
-
-        if all_tickets.is_empty() {
-            return Ok(ClosePositionResult {
-                sent: Vec::new(),
-                skipped: first_skipped,
-                failures: Vec::new(),
-            });
-        }
-
-        let (sent, failures) = self.submit_close_tickets(&all_tickets).await?;
-        Ok(ClosePositionResult {
-            sent,
-            skipped: first_skipped,
-            failures,
-        })
     }
 
     /// Closes all open derivative positions (optionally filtered by `instrument_filter`).
@@ -1458,7 +1483,10 @@ impl RestClient {
         RestTrading::new(self, start_cl_ord_id)
     }
 
-    /// Convenience wrapper around [`RestTrading::close_position`].
+    /// Convenience wrapper around [`RestTrading::close_position_leg`].
+    ///
+    /// When `opts.position_side` is `None` and both hedge legs are open for
+    /// `instrument`, returns [`Error::InvalidConfig`] without sending any order.
     ///
     /// # Errors
     ///
@@ -1652,6 +1680,9 @@ impl<'a> WsTrading<'a> {
     /// `newOrder` frames (`price = 0`, `tif = "ioc"`, `reduceOnly = true`) and
     /// awaiting each `orderAccepted` / `orderRejected` / `edgeReject`.
     ///
+    /// To select and close a position by instrument from an account position
+    /// snapshot with hedge-mode ambiguity checking, use [`Self::close_position_leg`].
+    ///
     /// # Errors
     ///
     /// Returns [`Error::Overflow`], [`Error::WebSocket`], [`Error::ConnectionClosed`],
@@ -1664,6 +1695,48 @@ impl<'a> WsTrading<'a> {
         split_oversize: bool,
     ) -> Result<ClosePositionResult> {
         match plan_close_position(position, instrument, split_oversize) {
+            ClosePositionPlan::Skipped(skip) => Ok(ClosePositionResult {
+                sent: Vec::new(),
+                skipped: Some(skip),
+                failures: Vec::new(),
+            }),
+            ClosePositionPlan::Orders(tickets) => {
+                let (sent, failures) = self.submit_ws_close_tickets(&tickets).await?;
+                Ok(ClosePositionResult {
+                    sent,
+                    skipped: None,
+                    failures,
+                })
+            }
+        }
+    }
+
+    /// Closes a specific `(instrument, position_side)` leg over WebSocket from the
+    /// caller's current position snapshot.
+    ///
+    /// When `position_side` is `Some(leg)`, matches only that hedge-mode leg.
+    /// When `position_side` is `None`, closes the open position if only one leg is
+    /// open (or in one-way mode); if both hedge legs are open for `instrument`,
+    /// returns [`Error::InvalidConfig`] without sending any WebSocket order frame.
+    /// Use [`Self::close_all_positions`] to close both legs intentionally.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidConfig`] if `position_side` is `None` and multiple
+    /// hedge legs are open for `instrument`, or [`Error::Overflow`],
+    /// [`Error::WebSocket`], [`Error::ConnectionClosed`], [`Error::Timeout`], or
+    /// [`Error::Json`]. Venue rejections are recorded in
+    /// [`ClosePositionResult::failures`].
+    pub async fn close_position_leg(
+        &mut self,
+        positions: &[PositionInput],
+        instruments: &[InstrumentLimits],
+        instrument: u32,
+        position_side: Option<PositionSide>,
+        split_oversize: bool,
+    ) -> Result<ClosePositionResult> {
+        let meta = instruments.iter().find(|i| i.instrument == instrument);
+        match plan_close_position_leg(positions, meta, instrument, position_side, split_oversize)? {
             ClosePositionPlan::Skipped(skip) => Ok(ClosePositionResult {
                 sent: Vec::new(),
                 skipped: Some(skip),
