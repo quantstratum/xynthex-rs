@@ -160,3 +160,129 @@ fn non_exhaustive_sbe_and_fixp_variants_match_with_dot_dot() {
         other => panic!("expected FixpMessage::EstablishmentAck, got {other:?}"),
     }
 }
+
+#[test]
+fn client_sent_fixp_variants_can_be_built_encoded_and_matched_with_dot_dot() {
+    let sid = [0x42u8; 16];
+    let messages = [
+        FixpMessage::Sequence { next_seq_no: 7 },
+        FixpMessage::Terminate {
+            session_id: sid,
+            code: 0,
+            reason: "done".to_owned(),
+        },
+        FixpMessage::FinishedSending {
+            session_id: sid,
+            last_seq_no: 12,
+        },
+        FixpMessage::FinishedReceiving { session_id: sid },
+    ];
+
+    for msg in messages {
+        let encoded = msg.encode().unwrap();
+        let decoded = FixpMessage::decode(&encoded).unwrap();
+        assert_eq!(decoded, msg);
+
+        match decoded {
+            FixpMessage::Sequence { next_seq_no, .. } => assert_eq!(next_seq_no, 7),
+            FixpMessage::Terminate { code, .. } => assert_eq!(code, 0),
+            FixpMessage::FinishedSending { last_seq_no, .. } => assert_eq!(last_seq_no, 12),
+            FixpMessage::FinishedReceiving { session_id, .. } => assert_eq!(session_id, sid),
+            other => panic!("unexpected FIXP message: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn client_sent_sbe_md_and_oe_variants_can_be_built_and_matched_with_dot_dot() {
+    use xynthex_rs::types::{Lots, Ticks};
+
+    let md_msgs = [
+        SbeMdMessage::MdLogon {
+            token: "tok".to_owned(),
+        },
+        SbeMdMessage::Subscribe {
+            request_id: 1,
+            scope: 0,
+            instruments: vec![1, 2],
+        },
+        SbeMdMessage::Unsubscribe {
+            request_id: 2,
+            scope: 1,
+            instruments: vec![],
+        },
+    ];
+    for msg in md_msgs {
+        match msg {
+            SbeMdMessage::MdLogon { token, .. } => assert_eq!(token, "tok"),
+            SbeMdMessage::Subscribe { request_id, .. } => assert_eq!(request_id, 1),
+            SbeMdMessage::Unsubscribe { request_id, .. } => assert_eq!(request_id, 2),
+            other => panic!("unexpected SBE-MD message: {other:?}"),
+        }
+    }
+
+    let oe_msgs = [
+        SbeOeMessage::Credentials {
+            account: 10,
+            cod: 1,
+            secret: "sec".to_owned(),
+        },
+        SbeOeMessage::NewOrder {
+            cl_ord_id: 1,
+            instrument: 2,
+            side: 0,
+            qty: Lots(5),
+            ord_type: 0,
+            price: Ticks(100),
+            tif: 0,
+            exec_inst: 0,
+        },
+        SbeOeMessage::CancelOrder {
+            by: 0,
+            order_id: 9,
+            cl_ord_id: 0,
+        },
+        SbeOeMessage::ReplaceOrder {
+            by: 1,
+            order_id: 0,
+            cl_ord_id: 1,
+            price: Ticks(105),
+            qty: Lots(6),
+        },
+        SbeOeMessage::ReportReplayRequest { from: 42 },
+        SbeOeMessage::PlaceTrigger {
+            cl_ord_id: 2,
+            instrument: 2,
+            side: 1,
+            qty: Lots(3),
+            source: 0,
+            op: 1,
+            level: Ticks(95),
+            ord_type: 1,
+            price: Ticks(0),
+            tif: 0,
+            reduce_only: true,
+            oco: 0,
+        },
+        SbeOeMessage::CancelTrigger { cl_ord_id: 2 },
+        SbeOeMessage::MassCancel {
+            scope: 0,
+            instrument: 0,
+            side: 2,
+            triggers: true,
+        },
+    ];
+    for msg in oe_msgs {
+        match msg {
+            SbeOeMessage::Credentials { account, .. } => assert_eq!(account, 10),
+            SbeOeMessage::NewOrder { cl_ord_id, .. } => assert_eq!(cl_ord_id, 1),
+            SbeOeMessage::CancelOrder { order_id, .. } => assert_eq!(order_id, 9),
+            SbeOeMessage::ReplaceOrder { cl_ord_id, .. } => assert_eq!(cl_ord_id, 1),
+            SbeOeMessage::ReportReplayRequest { from, .. } => assert_eq!(from, 42),
+            SbeOeMessage::PlaceTrigger { cl_ord_id, .. } => assert_eq!(cl_ord_id, 2),
+            SbeOeMessage::CancelTrigger { cl_ord_id, .. } => assert_eq!(cl_ord_id, 2),
+            SbeOeMessage::MassCancel { triggers, .. } => assert!(triggers),
+            other => panic!("unexpected SBE-OE message: {other:?}"),
+        }
+    }
+}

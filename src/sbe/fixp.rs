@@ -141,7 +141,6 @@ pub enum FixpMessage {
         reason: String,
     },
     /// Template `8` (block 8): Sequenced heartbeat / next sequence notice.
-    #[non_exhaustive]
     Sequence {
         /// Next expected sequence number.
         next_seq_no: u64,
@@ -192,7 +191,6 @@ pub enum FixpMessage {
         reason: String,
     },
     /// Template `14` (block 17): Graceful or error session termination.
-    #[non_exhaustive]
     Terminate {
         /// 16-byte session UUID.
         session_id: [u8; 16],
@@ -202,7 +200,6 @@ pub enum FixpMessage {
         reason: String,
     },
     /// Template `15` (block 24): Sender finished sending messages.
-    #[non_exhaustive]
     FinishedSending {
         /// 16-byte session UUID.
         session_id: [u8; 16],
@@ -210,7 +207,6 @@ pub enum FixpMessage {
         last_seq_no: u64,
     },
     /// Template `16` (block 16): Receiver finished receiving messages.
-    #[non_exhaustive]
     FinishedReceiving {
         /// 16-byte session UUID.
         session_id: [u8; 16],

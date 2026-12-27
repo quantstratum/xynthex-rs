@@ -23,15 +23,18 @@ pub enum Error {
     #[error("http transport error: {0}")]
     Http(#[from] reqwest::Error),
 
-    /// HTTP error response returned by the Xynthex REST gateway.
+    /// Error response returned by the Xynthex REST gateway or WebSocket handshake.
     #[error("{}", format_api_error(*status, reason, text.as_deref()))]
     #[non_exhaustive]
     Api {
-        /// HTTP status code.
+        /// HTTP status code, or `401` for WebSocket `NotAuthorized` handshake
+        /// refusals and `0` for other WebSocket errors where no HTTP status was sent.
         status: u16,
-        /// Server reason string or response body.
+        /// Server reason string (for example `"NotAuthorized"` or `"NotAuthorized:expired"`)
+        /// or raw response body if the payload is not structured JSON.
         reason: String,
-        /// Optional book rejection detail text (for example from `reports[0].text`).
+        /// Optional extra detail text (for example from `reports[0].text` on REST
+        /// or `detail`/`param` on a WebSocket error frame).
         text: Option<String>,
         /// Optional numeric book rejection sub-code (for example from `reports[0].subCode`).
         sub_code: Option<u16>,

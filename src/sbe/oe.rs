@@ -104,7 +104,6 @@ pub struct SbePlaceTrigger {
 #[non_exhaustive]
 pub enum SbeOeMessage {
     /// Template `100`: Client credentials payload carried in FIXP Negotiate & Establish.
-    #[non_exhaustive]
     Credentials {
         /// Numeric account ID.
         account: u32,
@@ -114,7 +113,6 @@ pub enum SbeOeMessage {
         secret: String,
     },
     /// Template `101`: New order request.
-    #[non_exhaustive]
     NewOrder {
         /// Client order ID.
         cl_ord_id: u64,
@@ -134,7 +132,6 @@ pub enum SbeOeMessage {
         exec_inst: u8,
     },
     /// Template `102`: Cancel order request.
-    #[non_exhaustive]
     CancelOrder {
         /// Lookup mode (`0` orderId, `1` clOrdId).
         by: u8,
@@ -144,7 +141,6 @@ pub enum SbeOeMessage {
         cl_ord_id: u64,
     },
     /// Template `103`: Replace order request.
-    #[non_exhaustive]
     ReplaceOrder {
         /// Lookup mode (`0` orderId, `1` clOrdId).
         by: u8,
@@ -158,13 +154,11 @@ pub enum SbeOeMessage {
         qty: Lots,
     },
     /// Template `104`: Account report replay request.
-    #[non_exhaustive]
     ReportReplayRequest {
         /// Starting `acctSeq`.
         from: u64,
     },
     /// Template `105`: Place conditional trigger request.
-    #[non_exhaustive]
     PlaceTrigger {
         /// Client order ID.
         cl_ord_id: u64,
@@ -193,13 +187,11 @@ pub enum SbeOeMessage {
         oco: u64,
     },
     /// Template `106`: Cancel conditional trigger request.
-    #[non_exhaustive]
     CancelTrigger {
         /// Client order ID of the trigger to cancel.
         cl_ord_id: u64,
     },
     /// Template `107`: Mass cancel request (v4).
-    #[non_exhaustive]
     MassCancel {
         /// Mass cancel scope (`0` All, `1` Instrument).
         scope: u8,
