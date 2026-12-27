@@ -18,6 +18,7 @@ use crate::types::{
 /// Public gateway discovery response from `GET /auth/config`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[non_exhaustive]
 pub struct AuthConfig {
     /// REST API origin (empty when same-origin).
     #[serde(default)]
@@ -42,6 +43,7 @@ pub struct AuthConfig {
 /// Response from `GET /api/v1/status`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[non_exhaustive]
 pub struct StatusAnswer {
     /// Current run identifier.
     #[serde(default)]
@@ -93,6 +95,7 @@ pub struct StatusAnswer {
 /// Response from `GET /api/v1/run`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[non_exhaustive]
 pub struct RunAnswer {
     /// Current run identifier.
     #[serde(default)]
@@ -172,6 +175,7 @@ pub struct RunAnswer {
 /// Run summary row returned by `GET /api/v1/runs`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[non_exhaustive]
 pub struct RunRow {
     /// Run identifier.
     pub run_id: String,
@@ -200,6 +204,7 @@ pub struct RunRow {
 /// Paginated response from `GET /api/v1/runs`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[non_exhaustive]
 pub struct RunsAnswer {
     /// Run summary rows, newest first.
     #[serde(default)]
@@ -212,6 +217,7 @@ pub struct RunsAnswer {
 /// Instrument definition returned by REST and WebSocket.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[non_exhaustive]
 pub struct InstrumentDefinition {
     /// Feed sequence number.
     #[serde(
@@ -287,6 +293,7 @@ pub struct InstrumentDefinition {
 /// Response from `GET /api/v1/instruments`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[non_exhaustive]
 pub struct InstrumentsAnswer {
     /// Current definition sequence number.
     #[serde(
@@ -319,6 +326,7 @@ pub struct InstrumentsAnswer {
 /// Response from `GET /api/v1/instruments/{id}`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[non_exhaustive]
 pub struct InstrumentAnswer {
     /// Instrument definition.
     pub instrument: InstrumentDefinition,
@@ -339,6 +347,7 @@ pub struct InstrumentAnswer {
 /// Response from `GET /api/v1/reference`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[non_exhaustive]
 pub struct ReferenceAnswer {
     /// Current reference snapshot (index, option forwards, fixings).
     pub reference: Value,
@@ -362,6 +371,7 @@ pub struct ReferenceAnswer {
 /// Mark price entry returned by `GET /api/v1/marks`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[non_exhaustive]
 pub struct MarkEntry {
     /// Instrument identifier.
     pub instrument: u32,
@@ -387,6 +397,7 @@ pub struct MarkEntry {
 /// Response from `GET /api/v1/marks`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[non_exhaustive]
 pub struct MarksAnswer {
     /// All instrument mark entries.
     pub marks: Vec<MarkEntry>,
@@ -407,6 +418,7 @@ pub struct MarksAnswer {
 /// Response from `GET /api/v1/funding/{id}`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[non_exhaustive]
 pub struct FundingAnswer {
     /// Instrument identifier.
     pub instrument: u32,
@@ -433,6 +445,7 @@ pub struct FundingAnswer {
 /// Single L2 price level in a book snapshot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[non_exhaustive]
 pub struct BookLevel {
     /// Side (`buy` or `sell`).
     pub side: Side,
@@ -445,6 +458,7 @@ pub struct BookLevel {
 /// L2 order book snapshot returned by `GET /api/v1/book/{id}`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[non_exhaustive]
 pub struct BookSnapshot {
     /// Instrument identifier.
     pub instrument: u32,
@@ -462,6 +476,7 @@ pub struct BookSnapshot {
 /// Response from `GET /api/v1/book/{id}`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[non_exhaustive]
 pub struct BookAnswer {
     /// L2 book snapshot.
     pub book: BookSnapshot,
@@ -482,6 +497,7 @@ pub struct BookAnswer {
 /// Single trade record returned by `GET /api/v1/trades/{id}`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[non_exhaustive]
 pub struct TradeRecord {
     /// Optional instrument sequence number.
     #[serde(default, with = "str_num::opt_u64_serde")]
@@ -506,6 +522,7 @@ pub struct TradeRecord {
 /// Response from `GET /api/v1/trades/{id}`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[non_exhaustive]
 pub struct TradesAnswer {
     /// Instrument identifier.
     pub instrument: u32,
@@ -543,6 +560,7 @@ pub struct CandleQuery {
 /// Response from `GET /api/v1/candles/{key}`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[non_exhaustive]
 pub struct CandlesAnswer {
     /// Numeric instrument identifier (`None` for unlisted symbols or segment queries).
     #[serde(default)]
@@ -617,6 +635,7 @@ pub struct CandlesAnswer {
 /// Response from `GET /api/v1/index`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[non_exhaustive]
 pub struct IndexAnswer {
     /// Timeframe label.
     pub tf: String,
@@ -634,6 +653,7 @@ pub struct IndexAnswer {
 /// Response from `GET /api/v1/triggers`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[non_exhaustive]
 pub struct TriggersAnswer {
     /// Active or recent conditional triggers for the authenticated account.
     #[serde(default)]
@@ -643,6 +663,7 @@ pub struct TriggersAnswer {
 /// Single equity curve sample returned by `GET /api/v1/equity`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[non_exhaustive]
 pub struct EquityPoint {
     /// Logical timestamp in nanoseconds.
     #[serde(
@@ -657,6 +678,7 @@ pub struct EquityPoint {
 /// Response from `GET /api/v1/equity`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[non_exhaustive]
 pub struct EquityAnswer {
     /// Account equity history points.
     #[serde(default)]
@@ -671,6 +693,7 @@ const fn is_false(v: &bool) -> bool {
 /// Open order status returned by `GET /api/v1/orders` and `OrderView`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[non_exhaustive]
 pub enum OpenOrderStatus {
     /// Resting with zero fills (`"new"`).
     New,
@@ -681,6 +704,7 @@ pub enum OpenOrderStatus {
 /// Resting open order entry returned by `GET /api/v1/orders` and `OrderView`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[non_exhaustive]
 pub struct OpenOrder {
     /// Exchange order identifier.
     #[serde(
@@ -713,6 +737,7 @@ pub struct OpenOrder {
 /// Response from `GET /api/v1/orders`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[non_exhaustive]
 pub struct OrdersAnswer {
     /// Account open orders across all sessions, sorted by order ID.
     #[serde(default)]
@@ -722,6 +747,7 @@ pub struct OrdersAnswer {
 /// Response from `GET /api/v1/orders/{orderId}` and `GET /api/v1/client-orders/{clOrdId}`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[non_exhaustive]
 pub struct OrderView {
     /// The order while open, or `None` once terminal.
     #[serde(default)]
@@ -734,6 +760,7 @@ pub struct OrderView {
 /// Outcome of a REST order, trigger, or mass-cancel request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[non_exhaustive]
 pub enum OrderOutcome {
     /// Accepted by the venue (`200 OK`).
     Accepted,
@@ -746,6 +773,7 @@ pub enum OrderOutcome {
 /// Response from REST order and trigger mutation endpoints (`200` or `202`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[non_exhaustive]
 pub struct OrderAnswer {
     /// Request outcome (`accepted`, `rejected`, or `pending`).
     pub outcome: OrderOutcome,
@@ -778,6 +806,7 @@ pub struct OrderAnswer {
 /// Response from `DELETE /api/v1/orders` (`200` or `202`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[non_exhaustive]
 pub struct MassCancelAnswer {
     /// Request outcome (`accepted`, `rejected`, or `pending`).
     pub outcome: OrderOutcome,
@@ -886,6 +915,7 @@ pub struct PlaceTriggerBody {
 /// Response from `GET /api/v1/fills`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[non_exhaustive]
 pub struct FillsAnswer {
     /// Account fills across all sessions, oldest first.
     #[serde(default)]
@@ -913,6 +943,7 @@ pub struct FillsAnswer {
 /// Response from `GET /api/v1/session` and `DELETE /api/v1/session`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[non_exhaustive]
 pub struct SessionAnswer {
     /// Active REST order-entry session ID, or `None` if no session is open.
     #[serde(default)]
@@ -928,6 +959,7 @@ pub struct SessionAnswer {
 /// Cumulative realised PnL, fees, and funding from closed positions in the current run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[non_exhaustive]
 pub struct ClosedTotals {
     /// Cumulative realised PnL in cash quanta from closed positions.
     pub realised: CashQuanta,
@@ -940,6 +972,7 @@ pub struct ClosedTotals {
 /// Account collateral and margin totals from `GET /api/v1/account`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[non_exhaustive]
 pub struct CollateralTotals {
     /// Collateral view sequence number (advances with mark updates).
     #[serde(
@@ -977,6 +1010,7 @@ pub struct CollateralTotals {
 /// Account liquidation status record returned by `GET /api/v1/account`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[non_exhaustive]
 pub struct Liquidation {
     /// Liquidation state (`"started"` or `"ended"`).
     pub state: String,
@@ -1000,6 +1034,7 @@ pub struct Liquidation {
 /// Position settled at instrument expiry returned by `GET /api/v1/account`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[non_exhaustive]
 pub struct SettledRow {
     /// Sequence number of the expiry settlement.
     #[serde(
@@ -1033,6 +1068,7 @@ pub struct SettledRow {
 /// Black-76 option Greeks as exact decimal strings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[non_exhaustive]
 pub struct Greeks {
     /// Delta (`dV/dF`) in units of the underlying.
     pub delta: String,
@@ -1047,6 +1083,7 @@ pub struct Greeks {
 /// Option position Greeks returned when `includeGreeks=true`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[non_exhaustive]
 pub struct PositionGreeks {
     /// Forward price used to compute Greeks as an exact decimal string.
     pub forward: String,
@@ -1062,6 +1099,7 @@ pub struct PositionGreeks {
 /// Portfolio-level Greeks summed per underlying when `includeGreeks=true`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[non_exhaustive]
 pub struct UnderlyingGreeks {
     /// Underlying currency code (for example `"XYZ"`).
     pub underlying: String,
@@ -1079,6 +1117,7 @@ pub struct UnderlyingGreeks {
 /// and WebSocket `collateral` / `accountSnapshot` frames.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[non_exhaustive]
 pub struct PositionView {
     /// Opaque stable position identifier for the run.
     pub position_id: String,
@@ -1117,6 +1156,7 @@ pub struct PositionView {
 /// Previous run realised PnL, fees, and funding totals returned by `GET /api/v1/account`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[non_exhaustive]
 pub struct AccountPreviousRun {
     /// Identifier of the previous run.
     pub run_id: String,
@@ -1131,6 +1171,7 @@ pub struct AccountPreviousRun {
 /// Response from `GET /api/v1/account`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[non_exhaustive]
 pub struct AccountAnswer {
     /// Account record sequence number.
     #[serde(
@@ -1188,6 +1229,7 @@ pub struct PositionsQuery {
 /// Response from `GET /api/v1/positions`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[non_exhaustive]
 pub struct PositionsAnswer {
     /// Collateral view sequence number.
     #[serde(
@@ -1218,6 +1260,7 @@ pub struct PositionsAnswer {
 /// Response from `GET /api/v1/positions/{positionId}`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[non_exhaustive]
 pub struct PositionAnswer {
     /// Collateral view sequence number.
     #[serde(

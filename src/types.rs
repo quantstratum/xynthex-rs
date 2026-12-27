@@ -711,6 +711,7 @@ impl MassCancelSide {
 /// Outcome code carried in SBE `MassCancelReport (130)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
+#[non_exhaustive]
 pub enum MassCancelOutcome {
     /// Mass cancel was applied (`0`).
     Applied = 0,
@@ -1025,6 +1026,7 @@ impl TriggerOp {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 #[repr(u8)]
+#[non_exhaustive]
 pub enum InstrumentKind {
     /// Spot market (`0`).
     #[serde(alias = "spot")]
@@ -1087,6 +1089,7 @@ impl PutCall {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 #[repr(u8)]
+#[non_exhaustive]
 pub enum InstrumentStatus {
     /// Active for trading (`0`).
     #[serde(alias = "active")]

@@ -23,6 +23,7 @@ The target Xynthex server version is pinned in [`XYNTHEX_VERSION`](./XYNTHEX_VER
 
 | `xynthex-rs` | Xynthex Server | OpenAPI | SBE Schema | FIX 4.4 |
 |---|---|---|---|---|
+| `0.9.x` | `1.2.62` | `1.2.62` (24 trading + 11 auth paths + composite trading) | `22617` v4 / FIXP `2748` v0 | `FIX.4.4` + `q`/`r`/`20021` |
 | `0.8.x` | `1.2.62` | `1.2.62` (24 trading + 11 auth paths + composite trading) | `22617` v4 / FIXP `2748` v0 | `FIX.4.4` + `q`/`r`/`20021` |
 | `0.7.x` | `1.2.61` | `1.2.61` (24 trading + 11 auth paths) | `22617` v4 / FIXP `2748` v0 | `FIX.4.4` + `q`/`r`/`20021` |
 | `0.6.x` | `1.2.37` | `1.2.37` (24 paths) | `22617` v4 / FIXP `2748` v0 | `FIX.4.4` + `q`/`r`/`20021` |
@@ -124,7 +125,7 @@ Or add `xynthex-rs` directly to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-xynthex-rs = "0.8"
+xynthex-rs = "0.9"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
 ```
 
@@ -233,7 +234,7 @@ async fn main() -> xynthex_rs::Result<()> {
 
 ### 0b. Composite Trading Actions (`trading`)
 
-For a newly created account (for about one second) or right after an exchange run change (for about three seconds), read endpoints such as `GET /api/v1/positions` may answer `503` with reason `IngressFull:hub` until the account's first view is ready. `RestTrading` automatically retries only its read calls (`positions`, `instruments`, `orders`, `session`) on `503 IngressFull*` with exponential backoff (`200 ms` initial delay, `1 s` max delay, `5 s` total wait by default; configurable via `RestTrading::with_read_retry(ReadRetryConfig { ... })`). Order, cancel, and trigger writes are never retried. When the retry budget is exhausted, the original `Error::Api { status: 503, reason }` is returned.
+For a newly created account (for about one second) or right after an exchange run change (for about three seconds), read endpoints such as `GET /api/v1/positions` may answer `503` with reason `IngressFull:hub` until the account's first view is ready. `RestTrading` automatically retries only its read calls (`positions`, `instruments`, `orders`, `session`) on `503 IngressFull*` with exponential backoff (`200 ms` initial delay, `1 s` max delay, `5 s` total wait by default; configurable via `RestTrading::with_read_retry(ReadRetryConfig { ... })`). Order, cancel, and trigger writes are never retried. When the retry budget is exhausted, the original `Error::Api { status: 503, reason, .. }` is returned.
 
 ```rust,no_run
 use xynthex_rs::auth::{AccountRole, GuestBootstrapOptions, bootstrap_guest};
@@ -352,9 +353,9 @@ async fn main() -> xynthex_rs::Result<()> {
 
 The venue closes any WebSocket connection that does not answer server `Ping` frames with `Pong` within three heartbeat intervals (`HeartbeatTimeout`, where the interval is announced in `welcome.heartbeatMs`). `WsClient` spawns an internal background reader task on connect that continuously reads frames, automatically replies to every `Ping` with `Pong` even while the application is not calling `next_message()`, queues decoded `ServerMessage` frames for `next_message()`, and marks the session closed immediately if the peer closes the connection so subsequent sends return `Error::ConnectionClosed`.
 
-In the opposite direction, if a silent network cut stops data from arriving from the server without closing the TCP socket, the background reader enforces a liveness limit of three heartbeat intervals as announced by the server (`3 * welcome.heartbeatMs`; about 3 seconds with the current venue, which announces `1000 ms`, with a `15_000 ms` fallback only if `heartbeatMs` is absent or zero). Any incoming frame (including `Ping` or data) resets the timer. If nothing arrives within that limit, `WsClient` closes the connection and returns `Error::HeartbeatTimeout { limit_ms }` on the next `next_message()` call and on every subsequent send.
+In the opposite direction, if a silent network cut stops data from arriving from the server without closing the TCP socket, the background reader enforces a liveness limit of three heartbeat intervals as announced by the server (`3 * welcome.heartbeatMs`; about 3 seconds with the current venue, which announces `1000 ms`, with a `15_000 ms` fallback only if `heartbeatMs` is absent or zero). Any incoming frame (including `Ping` or data) resets the timer. If nothing arrives within that limit, `WsClient` closes the connection and returns `Error::HeartbeatTimeout { limit_ms, .. }` on the next `next_message()` call and on every subsequent send.
 
-The queue of unread incoming messages is bounded to `DEFAULT_WS_MAX_QUEUE` (`4096`) messages by default, and can be configured with `WsClient::connect_with_max_queue(url, token, max_queue)`. If the application reads more slowly than messages arrive and a new message arrives while the queue is full, `WsClient` clears the unread queue, closes the WebSocket connection, and returns `Error::SlowConsumer { limit }` on the next `next_message()` call and on every subsequent send. An application that reads continuously with `next_message()` will never hit this limit.
+The queue of unread incoming messages is bounded to `DEFAULT_WS_MAX_QUEUE` (`4096`) messages by default, and can be configured with `WsClient::connect_with_max_queue(url, token, max_queue)`. If the application reads more slowly than messages arrive and a new message arrives while the queue is full, `WsClient` clears the unread queue, closes the WebSocket connection, and returns `Error::SlowConsumer { limit, .. }` on the next `next_message()` call and on every subsequent send. An application that reads continuously with `next_message()` will never hit this limit.
 
 ```rust,no_run
 use xynthex_rs::types::{
@@ -399,7 +400,7 @@ async fn main() -> xynthex_rs::Result<()> {
 
 Keeping a FIX 4.4 session alive is the application's responsibility. `FixClient` does not spawn a background heartbeat or reader task. After calling `fix.logon(heartbeat_secs, cod)`, send `fix.heartbeat(None).await?` at least once every `heartbeat_secs` seconds (for example, on a timer every `heartbeat_secs / 2` seconds) and reply to any server `FixMsgType::TestRequest` with `fix.heartbeat(msg.get(112)).await?`. If the connection stays silent past the negotiated `HeartBtInt` tolerance, the server closes the session.
 
-To detect a silent network cut, `FixClient::next_message()` enforces a liveness limit of `3 * HeartBtInt` (taken from the `Logon` acknowledgement tag `108` or the requested `heartbeat_secs`, defaulting to `90 s`). If nothing arrives within that limit, `FixClient` marks the session closed and returns `Error::HeartbeatTimeout { limit_ms }` on read and on every subsequent send. Because `FixClient` does not read in the background, the application must call `next_message()` to detect either a peer close or a silent cut; until it does, sends keep returning without an error.
+To detect a silent network cut, `FixClient::next_message()` enforces a liveness limit of `3 * HeartBtInt` (taken from the `Logon` acknowledgement tag `108` or the requested `heartbeat_secs`, defaulting to `90 s`). If nothing arrives within that limit, `FixClient` marks the session closed and returns `Error::HeartbeatTimeout { limit_ms, .. }` on read and on every subsequent send. Because `FixClient` does not read in the background, the application must call `next_message()` to detect either a peer close or a silent cut; until it does, sends keep returning without an error.
 
 ```rust,no_run
 use std::time::Duration;
@@ -478,7 +479,7 @@ async fn main() -> xynthex_rs::Result<()> {
 
 ### 4. SBE Market Data (`SbeMdClient`)
 
-To detect a silent network cut, `SbeMdClient::next_message()` enforces a liveness limit of three heartbeat intervals as announced by the server (`3 * logon_ack.heartbeat_ms`; about 3 seconds with the current venue, which announces `1000 ms`, with a `15_000 ms` fallback only if `heartbeat_ms` is `0`). If nothing arrives within that limit, `SbeMdClient` marks the session closed and returns `Error::HeartbeatTimeout { limit_ms }` on read and on every subsequent send. Because `SbeMdClient` does not read in the background, the application must call `next_message()` to detect either a peer close or a silent cut; until it does, sends keep returning without an error.
+To detect a silent network cut, `SbeMdClient::next_message()` enforces a liveness limit of three heartbeat intervals as announced by the server (`3 * logon_ack.heartbeat_ms`; about 3 seconds with the current venue, which announces `1000 ms`, with a `15_000 ms` fallback only if `heartbeat_ms` is `0`). If nothing arrives within that limit, `SbeMdClient` marks the session closed and returns `Error::HeartbeatTimeout { limit_ms, .. }` on read and on every subsequent send. Because `SbeMdClient` does not read in the background, the application must call `next_message()` to detect either a peer close or a silent cut; until it does, sends keep returning without an error.
 
 ```rust,no_run
 use xynthex_rs::sbe::md::{SbeMdClient, SbeMdMessage, SbeScope};
@@ -505,7 +506,7 @@ async fn main() -> xynthex_rs::Result<()> {
 
 Keeping an SBE Order Entry (FIXP) session alive is the application's responsibility. `SbeOeClient` does not spawn a background keepalive or reader task. After `SbeOeClient::connect(...)` establishes the session, read the negotiated interval with `oe.keepalive_ms()` and call `oe.send_sequence_heartbeat().await?` before that interval elapses (for example, every `keepalive_ms / 2`). If no message or FIXP `Sequence (8)` heartbeat is sent within the keepalive window, the server terminates the session with `keepalive interval lapsed`.
 
-To detect a silent network cut, `SbeOeClient::next_message()` enforces a liveness limit of three keepalive intervals as announced by the server (`3 * keepalive_ms` from `EstablishmentAck`; about 3 seconds with the current venue, which announces `1000 ms` even when the client requests `5000` or `30000`, with a `15_000 ms` fallback only if `keepalive_ms` is `0`). If nothing arrives within that limit, `SbeOeClient` marks the session closed and returns `Error::HeartbeatTimeout { limit_ms }` on read and on every subsequent send. Because `SbeOeClient` does not read in the background, the application must call `next_message()` to detect either a peer close or a silent cut; until it does, sends keep returning without an error.
+To detect a silent network cut, `SbeOeClient::next_message()` enforces a liveness limit of three keepalive intervals as announced by the server (`3 * keepalive_ms` from `EstablishmentAck`; about 3 seconds with the current venue, which announces `1000 ms` even when the client requests `5000` or `30000`, with a `15_000 ms` fallback only if `keepalive_ms` is `0`). If nothing arrives within that limit, `SbeOeClient` marks the session closed and returns `Error::HeartbeatTimeout { limit_ms, .. }` on read and on every subsequent send. Because `SbeOeClient` does not read in the background, the application must call `next_message()` to detect either a peer close or a silent cut; until it does, sends keep returning without an error.
 
 ```rust,no_run
 use std::time::Duration;

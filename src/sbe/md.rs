@@ -56,6 +56,7 @@ impl SbeScope {
 
 /// One L2 price level inside SBE `BookSnapshot (10)` or `BookDelta (11)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct SbeBookLevel {
     /// `0` = Buy/Bid, `1` = Sell/Ask.
     pub side: u8,
@@ -67,6 +68,7 @@ pub struct SbeBookLevel {
 
 /// Option forward entry inside `RefSnapshot (19)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct SbeRefForward {
     /// Expiry logical timestamp.
     pub expiry: u64,
@@ -78,6 +80,7 @@ pub struct SbeRefForward {
 
 /// Settlement fixing entry inside `RefSnapshot (19)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct SbeRefFixing {
     /// Expiry logical timestamp.
     pub expiry: u64,
@@ -89,6 +92,7 @@ pub struct SbeRefFixing {
 
 /// Decoded `MdLogonAck (2)` handshake payload.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct MdLogonAck {
     /// Feed identifier.
     pub feed: u32,
@@ -109,6 +113,7 @@ pub struct MdLogonAck {
 #[non_exhaustive]
 pub enum SbeMdMessage {
     /// Template `1`: Client logon with Ed25519 token.
+    #[non_exhaustive]
     MdLogon {
         /// Ed25519 bearer token.
         token: String,
@@ -116,11 +121,13 @@ pub enum SbeMdMessage {
     /// Template `2`: Server logon acknowledgement.
     MdLogonAck(MdLogonAck),
     /// Template `3`: Server logon rejection.
+    #[non_exhaustive]
     MdLogonReject {
         /// Numeric S1 reject code.
         reason: u16,
     },
     /// Template `4`: Client subscribe request.
+    #[non_exhaustive]
     Subscribe {
         /// Client request ID.
         request_id: u32,
@@ -130,6 +137,7 @@ pub enum SbeMdMessage {
         instruments: Vec<u32>,
     },
     /// Template `5`: Client unsubscribe request.
+    #[non_exhaustive]
     Unsubscribe {
         /// Client request ID.
         request_id: u32,
@@ -139,11 +147,13 @@ pub enum SbeMdMessage {
         instruments: Vec<u32>,
     },
     /// Template `6`: Server subscription acknowledgement.
+    #[non_exhaustive]
     SubscribeAck {
         /// Echoed request ID.
         request_id: u32,
     },
     /// Template `7`: Server subscription rejection.
+    #[non_exhaustive]
     SubscribeReject {
         /// Echoed request ID.
         request_id: u32,
@@ -153,6 +163,7 @@ pub enum SbeMdMessage {
         instrument: u32,
     },
     /// Template `8`: Instrument definition.
+    #[non_exhaustive]
     InstrumentDefinition {
         /// Feed sequence number.
         feed_seq: u64,
@@ -198,6 +209,7 @@ pub enum SbeMdMessage {
         status: u8,
     },
     /// Template `9`: Instrument status update.
+    #[non_exhaustive]
     InstrumentStatus {
         /// Feed sequence number.
         feed_seq: u64,
@@ -213,6 +225,7 @@ pub enum SbeMdMessage {
         status: u8,
     },
     /// Template `10`: Chunked L2 order book snapshot.
+    #[non_exhaustive]
     BookSnapshot {
         /// Feed sequence number.
         feed_seq: u64,
@@ -230,6 +243,7 @@ pub enum SbeMdMessage {
         levels: Vec<SbeBookLevel>,
     },
     /// Template `11`: Incremental L2 order book delta.
+    #[non_exhaustive]
     BookDelta {
         /// Feed sequence number.
         feed_seq: u64,
@@ -247,6 +261,7 @@ pub enum SbeMdMessage {
         levels: Vec<SbeBookLevel>,
     },
     /// Template `12`: Public trade print.
+    #[non_exhaustive]
     Trade {
         /// Feed sequence number.
         feed_seq: u64,
@@ -268,6 +283,7 @@ pub enum SbeMdMessage {
         taker_side: u8,
     },
     /// Template `13`: Mark price update.
+    #[non_exhaustive]
     Mark {
         /// Feed sequence number.
         feed_seq: u64,
@@ -285,6 +301,7 @@ pub enum SbeMdMessage {
         open_interest: Option<Lots>,
     },
     /// Template `14`: Perpetual funding rate update.
+    #[non_exhaustive]
     FundingRate {
         /// Feed sequence number.
         feed_seq: u64,
@@ -306,6 +323,7 @@ pub enum SbeMdMessage {
         mark: Dec128,
     },
     /// Template `15`: Underlying index value.
+    #[non_exhaustive]
     IndexValue {
         /// Feed sequence number.
         feed_seq: u64,
@@ -321,6 +339,7 @@ pub enum SbeMdMessage {
         stale: bool,
     },
     /// Template `16`: Option forward price.
+    #[non_exhaustive]
     OptionForward {
         /// Feed sequence number.
         feed_seq: u64,
@@ -336,6 +355,7 @@ pub enum SbeMdMessage {
         value: Dec128,
     },
     /// Template `17`: Settlement fixing sample.
+    #[non_exhaustive]
     Fixing {
         /// Feed sequence number.
         feed_seq: u64,
@@ -353,6 +373,7 @@ pub enum SbeMdMessage {
         value: Dec128,
     },
     /// Template `18`: Final expiry settlement price.
+    #[non_exhaustive]
     Settlement {
         /// Feed sequence number.
         feed_seq: u64,
@@ -368,6 +389,7 @@ pub enum SbeMdMessage {
         price: Dec128,
     },
     /// Template `19`: Reference data snapshot.
+    #[non_exhaustive]
     RefSnapshot {
         /// Feed sequence number.
         feed_seq: u64,
@@ -389,6 +411,7 @@ pub enum SbeMdMessage {
         fixings: Vec<SbeRefFixing>,
     },
     /// Template `20`: Release batch boundary.
+    #[non_exhaustive]
     ReleaseEnd {
         /// Feed sequence number.
         feed_seq: u64,
@@ -396,6 +419,7 @@ pub enum SbeMdMessage {
         release_t: u64,
     },
     /// Template `21`: Market data heartbeat.
+    #[non_exhaustive]
     Heartbeat {
         /// Feed sequence number.
         feed_seq: u64,
@@ -403,6 +427,7 @@ pub enum SbeMdMessage {
         release_t: u64,
     },
     /// Template `22`: Exchange run status.
+    #[non_exhaustive]
     RunStatus {
         /// Pacing factor `k` (`Dec128`).
         k: Dec128,
@@ -414,11 +439,13 @@ pub enum SbeMdMessage {
         sealed: bool,
     },
     /// Template `23`: Exchange run ended.
+    #[non_exhaustive]
     RunEnded {
         /// Final feed sequence number.
         feed_seq: u64,
     },
     /// Template `24`: End of initial instrument definitions snapshot.
+    #[non_exhaustive]
     DefinitionsEnd {
         /// Echoed request ID.
         request_id: u32,

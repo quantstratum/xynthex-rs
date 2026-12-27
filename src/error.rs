@@ -25,6 +25,7 @@ pub enum Error {
 
     /// HTTP error response returned by the Xynthex REST gateway.
     #[error("{}", format_api_error(*status, reason, text.as_deref()))]
+    #[non_exhaustive]
     Api {
         /// HTTP status code.
         status: u16,
@@ -38,6 +39,7 @@ pub enum Error {
 
     /// HTTP error response returned by the Xynthex account and auth API (`/auth/*`).
     #[error("auth error (status {status}): {message}")]
+    #[non_exhaustive]
     Auth {
         /// HTTP status code.
         status: u16,
@@ -61,6 +63,7 @@ pub enum Error {
 
     /// Unread WebSocket message queue reached its configured limit and the connection was closed.
     #[error("websocket slow consumer: unread message queue exceeded limit ({limit})")]
+    #[non_exhaustive]
     SlowConsumer {
         /// Configured maximum number of unread messages.
         limit: usize,
@@ -69,6 +72,7 @@ pub enum Error {
     /// No message or heartbeat arrived from the server within the session liveness limit
     /// and the session was closed.
     #[error("heartbeat timeout: no data arrived from server for {limit_ms} ms")]
+    #[non_exhaustive]
     HeartbeatTimeout {
         /// Liveness limit in milliseconds (three heartbeat or keepalive intervals).
         limit_ms: u64,
@@ -92,6 +96,7 @@ pub enum Error {
 
     /// FIXP session handshake or lifecycle rejection.
     #[error("{}", format_fixp_reject(step, *code, *code_name, reason))]
+    #[non_exhaustive]
     FixpReject {
         /// FIXP handshake step that was rejected (for example `"Negotiate"` or `"Establish"`).
         step: &'static str,
@@ -105,6 +110,7 @@ pub enum Error {
 
     /// SBE market data logon or subscription rejection.
     #[error("sbe market data reject (reason code {reason})")]
+    #[non_exhaustive]
     SbeMdReject {
         /// Numeric S1 or gateway reject code.
         reason: u16,
