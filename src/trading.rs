@@ -94,6 +94,7 @@ fn is_retryable_ingress_full(err: &Error) -> bool {
         Error::Api {
             status: 503,
             reason,
+            ..
         } if reason.starts_with("IngressFull")
     )
 }
