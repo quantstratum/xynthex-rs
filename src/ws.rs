@@ -47,6 +47,38 @@ fn ws_liveness_limit_ms(welcome: &Value) -> u64 {
     hb_ms.saturating_mul(WS_LIVENESS_MULTIPLIER)
 }
 
+fn ws_handshake_error(payload: &Value) -> Error {
+    let reason = payload
+        .get("reason")
+        .and_then(Value::as_str)
+        .map_or_else(|| payload.to_string(), str::to_owned);
+    let status = if reason == "NotAuthorized" || reason.starts_with("NotAuthorized:") {
+        401
+    } else {
+        0
+    };
+    let param = payload
+        .get("param")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+    let detail = payload
+        .get("detail")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty());
+    let text = match (param, detail) {
+        (Some(p), Some(d)) => Some(format!("param: {p}, detail: {d}")),
+        (Some(p), None) => Some(format!("param: {p}")),
+        (None, Some(d)) => Some(d.to_owned()),
+        (None, None) => None,
+    };
+    Error::Api {
+        status,
+        reason,
+        text,
+        sub_code: None,
+    }
+}
+
 #[allow(clippy::trivially_copy_pass_by_ref)]
 const fn is_false(v: &bool) -> bool {
     !*v
@@ -607,7 +639,12 @@ impl WsClient {
     ///
     /// Returns [`Error::WebSocket`], [`Error::Json`], [`Error::ConnectionClosed`],
     /// [`Error::SlowConsumer`], or [`Error::Api`] if the server responds with an
-    /// `error` frame.
+    /// `error` frame before `welcome`. For handshake `error` frames, `reason`
+    /// holds the server's plain-text reason string (for example `"NotAuthorized"`
+    /// or `"NotAuthorized:expired"`), `status` is `401` for `"NotAuthorized"`
+    /// (including `"NotAuthorized:*"` variants) and `0` for other WebSocket
+    /// errors where the server sent no HTTP status, and any extra `detail` or
+    /// `param` field is preserved in `text`.
     pub async fn connect(url: &str, token: &str) -> Result<Self> {
         Self::connect_with_max_queue(url, token, DEFAULT_WS_MAX_QUEUE).await
     }
@@ -625,7 +662,11 @@ impl WsClient {
     /// Returns [`Error::InvalidConfig`] if `max_queue` is `0`, or
     /// [`Error::WebSocket`], [`Error::Json`], [`Error::ConnectionClosed`],
     /// [`Error::SlowConsumer`], or [`Error::Api`] if the server responds with an
-    /// `error` frame.
+    /// `error` frame before `welcome`. For handshake `error` frames, `reason`
+    /// holds the server's plain-text reason string, `status` is `401` for
+    /// `"NotAuthorized"` (including `"NotAuthorized:*"` variants) and `0` for
+    /// other WebSocket errors where no HTTP status was sent, and any extra
+    /// `detail` or `param` field is preserved in `text`.
     pub async fn connect_with_max_queue(url: &str, token: &str, max_queue: usize) -> Result<Self> {
         if max_queue == 0 {
             return Err(Error::InvalidConfig(
@@ -790,12 +831,7 @@ impl WsClient {
                 client.welcome = w;
                 Ok(client)
             }
-            ServerMessage::Error(e) => Err(Error::Api {
-                status: 400,
-                reason: e.to_string(),
-                text: None,
-                sub_code: None,
-            }),
+            ServerMessage::Error(e) => Err(ws_handshake_error(&e)),
             other => Err(Error::InvalidConfig(format!(
                 "expected welcome frame after hello, got {other:?}"
             ))),
@@ -1840,5 +1876,109 @@ mod tests {
         client.close_session().await.unwrap();
         client.close().await.unwrap();
         server.await.unwrap();
+    }
+
+    async fn connect_with_handshake_error(error_frame: &'static str) -> Error {
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::accept_async;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(sock).await.unwrap();
+            let hello = ws.next().await.unwrap().unwrap();
+            assert!(matches!(hello, Message::Text(_)));
+            ws.send(Message::Text(error_frame.into())).await.unwrap();
+            let _ = ws.close(None).await;
+        });
+
+        let url = format!("ws://{addr}/ws");
+        let err = WsClient::connect(&url, "tok.test").await.unwrap_err();
+        server.await.unwrap();
+        err
+    }
+
+    #[tokio::test]
+    async fn ws_connect_not_authorized_returns_status_401_and_plain_reason() {
+        let err =
+            connect_with_handshake_error(r#"{"type":"error","reason":"NotAuthorized"}"#).await;
+        match err {
+            Error::Api {
+                status,
+                reason,
+                text,
+                sub_code,
+            } => {
+                assert_eq!(status, 401);
+                assert_eq!(reason, "NotAuthorized");
+                assert_eq!(text, None);
+                assert_eq!(sub_code, None);
+            }
+            other => panic!("expected Error::Api, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn ws_connect_not_authorized_expired_preserves_full_reason_with_status_401() {
+        let err =
+            connect_with_handshake_error(r#"{"type":"error","reason":"NotAuthorized:expired"}"#)
+                .await;
+        match err {
+            Error::Api {
+                status,
+                reason,
+                text,
+                sub_code,
+            } => {
+                assert_eq!(status, 401);
+                assert_eq!(reason, "NotAuthorized:expired");
+                assert_eq!(text, None);
+                assert_eq!(sub_code, None);
+            }
+            other => panic!("expected Error::Api, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn ws_connect_non_auth_error_returns_status_0_and_plain_reason() {
+        let err = connect_with_handshake_error(r#"{"type":"error","reason":"RateLimited"}"#).await;
+        match err {
+            Error::Api {
+                status,
+                reason,
+                text,
+                sub_code,
+            } => {
+                assert_eq!(status, 0);
+                assert_eq!(reason, "RateLimited");
+                assert_eq!(text, None);
+                assert_eq!(sub_code, None);
+            }
+            other => panic!("expected Error::Api, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn ws_connect_error_preserves_detail_and_param_in_text_without_altering_reason() {
+        let err = connect_with_handshake_error(
+            r#"{"type":"error","reason":"BadRequest","param":"protocol","detail":"expected 1"}"#,
+        )
+        .await;
+        match err {
+            Error::Api {
+                status,
+                reason,
+                text,
+                sub_code,
+            } => {
+                assert_eq!(status, 0);
+                assert_eq!(reason, "BadRequest");
+                assert_eq!(text.as_deref(), Some("param: protocol, detail: expected 1"));
+                assert_eq!(sub_code, None);
+            }
+            other => panic!("expected Error::Api, got {other:?}"),
+        }
     }
 }

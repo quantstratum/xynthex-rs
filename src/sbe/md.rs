@@ -113,7 +113,6 @@ pub struct MdLogonAck {
 #[non_exhaustive]
 pub enum SbeMdMessage {
     /// Template `1`: Client logon with Ed25519 token.
-    #[non_exhaustive]
     MdLogon {
         /// Ed25519 bearer token.
         token: String,
@@ -127,7 +126,6 @@ pub enum SbeMdMessage {
         reason: u16,
     },
     /// Template `4`: Client subscribe request.
-    #[non_exhaustive]
     Subscribe {
         /// Client request ID.
         request_id: u32,
@@ -137,7 +135,6 @@ pub enum SbeMdMessage {
         instruments: Vec<u32>,
     },
     /// Template `5`: Client unsubscribe request.
-    #[non_exhaustive]
     Unsubscribe {
         /// Client request ID.
         request_id: u32,
