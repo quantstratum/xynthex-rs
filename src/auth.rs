@@ -75,6 +75,7 @@ pub enum UserKind {
 
 /// Response from `GET /auth/health`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct Health {
     /// Service health status (always `"ok"` when healthy).
     pub status: String,
@@ -83,6 +84,7 @@ pub struct Health {
 /// Response from `GET /auth/config`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[non_exhaustive]
 pub struct PublicConfig {
     /// Whether Google OIDC sign-in is enabled.
     #[serde(default)]
@@ -108,6 +110,7 @@ pub struct PublicConfig {
 ///
 /// Wire field names are `snake_case`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct PublicEndpoints {
     /// Dedicated REST/WS TLS origin, or empty string for same-origin.
     #[serde(default)]
@@ -127,6 +130,7 @@ pub struct PublicEndpoints {
 /// `GET /auth/me`, and `PATCH /auth/account`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[non_exhaustive]
 pub struct UserView {
     /// Internal user identifier.
     pub id: String,
@@ -161,6 +165,7 @@ fn default_key_scopes() -> Vec<KeyScope> {
 ///
 /// Never contains the full secret token. Wire field names are `snake_case`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct ApiKeyRecord {
     /// Key identifier (matches the Ed25519 token `jti`).
     pub id: String,
@@ -188,6 +193,7 @@ pub struct ApiKeyRecord {
 
 /// Response from `GET /auth/api-keys`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct ApiKeyList {
     /// The user's API keys (never containing secret tokens).
     #[serde(default)]
@@ -199,6 +205,7 @@ pub struct ApiKeyList {
 /// The [`Self::token`] field is redacted in [`fmt::Debug`] output.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[non_exhaustive]
 pub struct CreatedApiKey {
     /// Stored metadata for the newly created key (`snake_case` on wire).
     pub key: ApiKeyRecord,
@@ -229,6 +236,7 @@ impl fmt::Debug for CreatedApiKey {
 /// The [`Self::token`] field is redacted in [`fmt::Debug`] output.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[non_exhaustive]
 pub struct GatewayToken {
     /// Short-lived Ed25519 bearer token (redacted in `Debug`).
     pub token: String,
@@ -254,6 +262,7 @@ impl fmt::Debug for GatewayToken {
 /// Response from `POST /auth/deposit`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[non_exhaustive]
 pub struct DepositAccepted {
     /// Always `true` when the venue accepted the adjustment.
     pub accepted: bool,
@@ -267,6 +276,7 @@ pub struct DepositAccepted {
 
 /// Response from `POST /auth/logout`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct LoggedOut {
     /// Always `true` when sign-out succeeded.
     pub ok: bool,
@@ -274,6 +284,7 @@ pub struct LoggedOut {
 
 /// Response from `DELETE /auth/api-keys/{id}`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct Revoked {
     /// Always `true` when revocation succeeded.
     pub revoked: bool,
@@ -785,6 +796,7 @@ pub struct GuestBootstrapOptions {
 /// Bundle returned by [`bootstrap_guest`] containing the active guest [`AuthClient`],
 /// account profile, minted API key, ready-to-use [`RestClient`], and [`ClientConfig`].
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub struct GuestSession {
     /// Guest [`AuthClient`] holding the active `xynthex_session` cookie.
     /// Call `auth.logout().await` when done to delete the temporary guest account.

@@ -29,6 +29,7 @@ use crate::types::{
 
 /// Common 33-byte report header (`RPT_HDR`) present on account reports.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ReportHeader {
     /// Per-account monotonic sequence number (`acctSeq@0`).
     pub acct_seq: u64,
@@ -46,6 +47,7 @@ pub struct ReportHeader {
 
 /// Common 87-byte order report header (`ORD_HDR`) extending [`ReportHeader`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct OrderReportHeader {
     /// Common 33-byte report header.
     pub rpt: ReportHeader,
@@ -102,6 +104,7 @@ pub struct SbePlaceTrigger {
 #[non_exhaustive]
 pub enum SbeOeMessage {
     /// Template `100`: Client credentials payload carried in FIXP Negotiate & Establish.
+    #[non_exhaustive]
     Credentials {
         /// Numeric account ID.
         account: u32,
@@ -111,6 +114,7 @@ pub enum SbeOeMessage {
         secret: String,
     },
     /// Template `101`: New order request.
+    #[non_exhaustive]
     NewOrder {
         /// Client order ID.
         cl_ord_id: u64,
@@ -130,6 +134,7 @@ pub enum SbeOeMessage {
         exec_inst: u8,
     },
     /// Template `102`: Cancel order request.
+    #[non_exhaustive]
     CancelOrder {
         /// Lookup mode (`0` orderId, `1` clOrdId).
         by: u8,
@@ -139,6 +144,7 @@ pub enum SbeOeMessage {
         cl_ord_id: u64,
     },
     /// Template `103`: Replace order request.
+    #[non_exhaustive]
     ReplaceOrder {
         /// Lookup mode (`0` orderId, `1` clOrdId).
         by: u8,
@@ -152,11 +158,13 @@ pub enum SbeOeMessage {
         qty: Lots,
     },
     /// Template `104`: Account report replay request.
+    #[non_exhaustive]
     ReportReplayRequest {
         /// Starting `acctSeq`.
         from: u64,
     },
     /// Template `105`: Place conditional trigger request.
+    #[non_exhaustive]
     PlaceTrigger {
         /// Client order ID.
         cl_ord_id: u64,
@@ -185,11 +193,13 @@ pub enum SbeOeMessage {
         oco: u64,
     },
     /// Template `106`: Cancel conditional trigger request.
+    #[non_exhaustive]
     CancelTrigger {
         /// Client order ID of the trigger to cancel.
         cl_ord_id: u64,
     },
     /// Template `107`: Mass cancel request (v4).
+    #[non_exhaustive]
     MassCancel {
         /// Mass cancel scope (`0` All, `1` Instrument).
         scope: u8,
@@ -201,6 +211,7 @@ pub enum SbeOeMessage {
         triggers: bool,
     },
     /// Template `110`: Session metadata pushed immediately after establishment.
+    #[non_exhaustive]
     SessionInfo {
         /// Assigned session ID.
         session: u32,
@@ -214,6 +225,7 @@ pub enum SbeOeMessage {
         xyz_quantum: Dec128,
     },
     /// Template `111`: Order accepted report.
+    #[non_exhaustive]
     OrderAccepted {
         /// Common order report header.
         hdr: OrderReportHeader,
@@ -225,6 +237,7 @@ pub enum SbeOeMessage {
         limit: Ticks,
     },
     /// Template `112`: Order rejected report.
+    #[non_exhaustive]
     OrderRejected {
         /// Common order report header.
         hdr: OrderReportHeader,
@@ -240,6 +253,7 @@ pub enum SbeOeMessage {
         text: String,
     },
     /// Template `113`: Execution fill report.
+    #[non_exhaustive]
     Fill {
         /// Common order report header.
         hdr: OrderReportHeader,
@@ -255,6 +269,7 @@ pub enum SbeOeMessage {
         fee: CashQuanta,
     },
     /// Template `114`: Terminal order completion report.
+    #[non_exhaustive]
     OrderDone {
         /// Common order report header.
         hdr: OrderReportHeader,
@@ -264,6 +279,7 @@ pub enum SbeOeMessage {
         cancel_reason: u8,
     },
     /// Template `115`: Order replaced report.
+    #[non_exhaustive]
     OrderReplaced {
         /// Common order report header.
         hdr: OrderReportHeader,
@@ -277,6 +293,7 @@ pub enum SbeOeMessage {
         qty: Lots,
     },
     /// Template `116`: Replace rejected report.
+    #[non_exhaustive]
     ReplaceRejected {
         /// Common order report header.
         hdr: OrderReportHeader,
@@ -290,6 +307,7 @@ pub enum SbeOeMessage {
         sub_code: u16,
     },
     /// Template `117`: Cancel rejected report.
+    #[non_exhaustive]
     CancelRejected {
         /// Common order report header.
         hdr: OrderReportHeader,
@@ -301,6 +319,7 @@ pub enum SbeOeMessage {
         reason: u16,
     },
     /// Template `118`: Edge-level pre-core rejection.
+    #[non_exhaustive]
     EdgeReject {
         /// Rejected client template ID.
         ref_template: u16,
@@ -316,11 +335,13 @@ pub enum SbeOeMessage {
         text: String,
     },
     /// Template `119`: Replay gap notice.
+    #[non_exhaustive]
     ReplayGap {
         /// Oldest available `acctSeq`.
         oldest: u64,
     },
     /// Template `120`: Replay completion notice.
+    #[non_exhaustive]
     ReplayComplete {
         /// Last `acctSeq` replayed.
         through: u64,
@@ -328,6 +349,7 @@ pub enum SbeOeMessage {
         latest: u64,
     },
     /// Template `121`: Session closed report.
+    #[non_exhaustive]
     SessionClosed {
         /// Common report header.
         rpt: ReportHeader,
@@ -337,6 +359,7 @@ pub enum SbeOeMessage {
         cancelled: u32,
     },
     /// Template `122`: Auto-deleveraging close report.
+    #[non_exhaustive]
     AdlClose {
         /// Common report header.
         rpt: ReportHeader,
@@ -354,6 +377,7 @@ pub enum SbeOeMessage {
         at_mark: bool,
     },
     /// Template `123`: Liquidation status report.
+    #[non_exhaustive]
     LiquidationStatus {
         /// Common report header.
         rpt: ReportHeader,
@@ -363,11 +387,13 @@ pub enum SbeOeMessage {
         outcome: u8,
     },
     /// Template `124`: Exchange run ended notice on order entry.
+    #[non_exhaustive]
     OrderRunEnded {
         /// Final feed sequence number.
         feed_seq: u64,
     },
     /// Template `125`: Conditional trigger accepted.
+    #[non_exhaustive]
     TriggerAccepted {
         /// Common report header.
         rpt: ReportHeader,
@@ -403,6 +429,7 @@ pub enum SbeOeMessage {
         oco: u64,
     },
     /// Template `126`: Conditional trigger rejected.
+    #[non_exhaustive]
     TriggerRejected {
         /// Common report header.
         rpt: ReportHeader,
@@ -416,6 +443,7 @@ pub enum SbeOeMessage {
         reason: u8,
     },
     /// Template `127`: Conditional trigger fired.
+    #[non_exhaustive]
     TriggerFired {
         /// Common report header.
         rpt: ReportHeader,
@@ -427,6 +455,7 @@ pub enum SbeOeMessage {
         qty: Lots,
     },
     /// Template `128`: Conditional trigger cancelled.
+    #[non_exhaustive]
     TriggerCancelled {
         /// Common report header.
         rpt: ReportHeader,
@@ -440,6 +469,7 @@ pub enum SbeOeMessage {
         reason: u8,
     },
     /// Template `129`: Conditional trigger deferred.
+    #[non_exhaustive]
     TriggerDeferred {
         /// Common report header.
         rpt: ReportHeader,
@@ -447,6 +477,7 @@ pub enum SbeOeMessage {
         trigger_id: u64,
     },
     /// Template `130`: Mass cancel report (v4).
+    #[non_exhaustive]
     MassCancelReport {
         /// Common report header (`@0..33`).
         rpt: ReportHeader,

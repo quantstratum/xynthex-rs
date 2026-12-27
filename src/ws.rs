@@ -400,6 +400,7 @@ pub enum ServerMessage {
 /// Typed view of a server WebSocket `error` frame ([`ServerMessage::Error`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[non_exhaustive]
 pub struct WsErrorFrame {
     /// Server reason string (for example `"NotAuthorized"` or `"Unsupported"`).
     pub reason: String,

@@ -97,6 +97,7 @@ impl FixMsgType {
 
 /// A decoded FIX 4.4 message with ordered `(tag, value)` fields.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct FixMessage {
     /// Parsed `MsgType (35)`.
     pub msg_type: FixMsgType,

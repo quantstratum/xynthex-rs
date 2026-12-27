@@ -66,6 +66,7 @@ pub const fn establishment_reject_code_name(code: u8) -> Option<&'static str> {
 
 /// All 17 FIXP session templates (Schema `2748`, Version `0`).
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum FixpMessage {
     /// Template `1` (block 25): Client session negotiation request.
     Negotiate {
@@ -79,6 +80,7 @@ pub enum FixpMessage {
         credentials: Vec<u8>,
     },
     /// Template `2` (block 25): Server negotiation acceptance.
+    #[non_exhaustive]
     NegotiationResponse {
         /// 16-byte session UUID.
         session_id: [u8; 16],
@@ -90,6 +92,7 @@ pub enum FixpMessage {
         credentials: Vec<u8>,
     },
     /// Template `3` (block 25): Server negotiation rejection.
+    #[non_exhaustive]
     NegotiationReject {
         /// 16-byte session UUID.
         session_id: [u8; 16],
@@ -114,6 +117,7 @@ pub enum FixpMessage {
         credentials: Vec<u8>,
     },
     /// Template `6` (block 36): Server establishment acknowledgement.
+    #[non_exhaustive]
     EstablishmentAck {
         /// 16-byte session UUID.
         session_id: [u8; 16],
@@ -125,6 +129,7 @@ pub enum FixpMessage {
         next_seq_no: u64,
     },
     /// Template `7` (block 25): Server establishment rejection.
+    #[non_exhaustive]
     EstablishmentReject {
         /// 16-byte session UUID.
         session_id: [u8; 16],
@@ -136,11 +141,13 @@ pub enum FixpMessage {
         reason: String,
     },
     /// Template `8` (block 8): Sequenced heartbeat / next sequence notice.
+    #[non_exhaustive]
     Sequence {
         /// Next expected sequence number.
         next_seq_no: u64,
     },
     /// Template `9` (block 24): Session context notice.
+    #[non_exhaustive]
     Context {
         /// 16-byte session UUID.
         session_id: [u8; 16],
@@ -161,6 +168,7 @@ pub enum FixpMessage {
         count: u32,
     },
     /// Template `12` (block 36): Retransmission response header.
+    #[non_exhaustive]
     Retransmission {
         /// 16-byte session UUID.
         session_id: [u8; 16],
@@ -172,6 +180,7 @@ pub enum FixpMessage {
         count: u32,
     },
     /// Template `13` (block 25): Retransmission rejection.
+    #[non_exhaustive]
     RetransmitReject {
         /// 16-byte session UUID.
         session_id: [u8; 16],
@@ -183,6 +192,7 @@ pub enum FixpMessage {
         reason: String,
     },
     /// Template `14` (block 17): Graceful or error session termination.
+    #[non_exhaustive]
     Terminate {
         /// 16-byte session UUID.
         session_id: [u8; 16],
@@ -192,6 +202,7 @@ pub enum FixpMessage {
         reason: String,
     },
     /// Template `15` (block 24): Sender finished sending messages.
+    #[non_exhaustive]
     FinishedSending {
         /// 16-byte session UUID.
         session_id: [u8; 16],
@@ -199,11 +210,13 @@ pub enum FixpMessage {
         last_seq_no: u64,
     },
     /// Template `16` (block 16): Receiver finished receiving messages.
+    #[non_exhaustive]
     FinishedReceiving {
         /// 16-byte session UUID.
         session_id: [u8; 16],
     },
     /// Template `17` (block 12): Idempotent sequence range applied.
+    #[non_exhaustive]
     Applied {
         /// Starting sequence number.
         from_seq_no: u64,
@@ -211,6 +224,7 @@ pub enum FixpMessage {
         count: u32,
     },
     /// Template `18` (block 12): Idempotent sequence range not applied.
+    #[non_exhaustive]
     NotApplied {
         /// Starting sequence number.
         from_seq_no: u64,

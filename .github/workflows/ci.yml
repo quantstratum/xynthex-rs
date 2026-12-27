@@ -26,3 +26,15 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Run pre-push gate
         run: make pre-push
+
+  semver-checks:
+    name: SemVer Checks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - uses: Swatinem/rust-cache@v2
+      - name: Check SemVer compatibility against crates.io
+        uses: obi1kenobi/cargo-semver-checks-action@v2
+        with:
+          rust-toolchain: 1.100.1
