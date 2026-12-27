@@ -263,6 +263,7 @@ fn client_sent_sbe_md_and_oe_variants_can_be_built_and_matched_with_dot_dot() {
             tif: 0,
             reduce_only: true,
             oco: 0,
+            position_side: None,
         },
         SbeOeMessage::CancelTrigger { cl_ord_id: 2 },
         SbeOeMessage::MassCancel {

@@ -44,8 +44,8 @@ use crate::rest::{
     PositionsQuery, RestClient,
 };
 use crate::types::{
-    InstrumentKind, Lots, OrderLookupBy, OrderType, Side, SignedLots, Ticks, Tif, TriggerOp,
-    TriggerSource,
+    InstrumentKind, Lots, OrderLookupBy, OrderType, PositionSide, Side, SignedLots, Ticks, Tif,
+    TriggerOp, TriggerSource,
 };
 use crate::ws::{NewOrderRequest, PlaceTriggerParams, ServerMessage, WsClient};
 
@@ -121,6 +121,9 @@ pub struct PositionInput {
     pub instrument: u32,
     /// Signed open position quantity in lots (`> 0` long, `< 0` short, `0` flat).
     pub lots: SignedLots,
+    /// Optional hedge-mode position leg (`long` or `short`; `None` in one-way mode).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position_side: Option<PositionSide>,
 }
 
 impl From<&PositionView> for PositionInput {
@@ -129,6 +132,7 @@ impl From<&PositionView> for PositionInput {
         Self {
             instrument: value.instrument,
             lots: value.lots,
+            position_side: value.position_side,
         }
     }
 }
@@ -206,6 +210,9 @@ pub enum CloseSkipReason {
 pub struct SkippedPosition {
     /// Numeric instrument identifier.
     pub instrument: u32,
+    /// Optional hedge-mode position leg (`long` or `short`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position_side: Option<PositionSide>,
     /// Instrument symbol, if known.
     pub symbol: Option<String>,
     /// Signed position lots that were skipped.
@@ -228,6 +235,9 @@ pub struct CloseOrderTicket {
     pub qty: Lots,
     /// Always `true` for close tickets.
     pub reduce_only: bool,
+    /// Optional hedge-mode position leg (`long` or `short`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position_side: Option<PositionSide>,
 }
 
 /// Outcome of planning a single position close via [`plan_close_position`].
@@ -269,6 +279,9 @@ pub struct TpSlRequest {
     pub qty: Option<Lots>,
     /// Optional instrument maximum order quantity for validation (`None` or `Lots(0)` skips check).
     pub max_qty: Option<Lots>,
+    /// Optional hedge-mode position leg (`long` or `short`; `None` in one-way mode).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position_side: Option<PositionSide>,
 }
 
 /// Protocol-agnostic conditional trigger specification.
@@ -299,6 +312,9 @@ pub struct TriggerTicket {
     pub tif: Option<Tif>,
     /// Reduce-only constraint flag.
     pub reduce_only: bool,
+    /// Optional hedge-mode position leg (`long` or `short`; `None` in one-way mode).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position_side: Option<PositionSide>,
 }
 
 /// Options for [`RestClient::close_position`] and [`RestClient::close_all_positions`].
@@ -310,6 +326,8 @@ pub struct CloseOptions {
     /// Optional starting `clOrdId` (`>= 1`). When `None`, allocates from a process-wide
     /// monotonic counter.
     pub start_cl_ord_id: Option<u64>,
+    /// Optional hedge-mode position leg filter for [`RestClient::close_position`].
+    pub position_side: Option<PositionSide>,
 }
 
 /// A close order that was accepted (or marked pending on REST `202`) by the venue.
@@ -520,6 +538,7 @@ pub fn plan_close_position(
     if raw_lots == 0 {
         return ClosePositionPlan::Skipped(SkippedPosition {
             instrument: position.instrument,
+            position_side: position.position_side,
             symbol: instrument_meta.map(|m| m.symbol.clone()),
             lots: position.lots,
             reason: CloseSkipReason::FlatPosition,
@@ -530,6 +549,7 @@ pub fn plan_close_position(
     let Some(meta) = instrument_meta else {
         return ClosePositionPlan::Skipped(SkippedPosition {
             instrument: position.instrument,
+            position_side: position.position_side,
             symbol: None,
             lots: position.lots,
             reason: CloseSkipReason::UnknownInstrument,
@@ -540,6 +560,7 @@ pub fn plan_close_position(
     if meta.kind == InstrumentKind::Spot {
         return ClosePositionPlan::Skipped(SkippedPosition {
             instrument: position.instrument,
+            position_side: position.position_side,
             symbol: Some(meta.symbol.clone()),
             lots: position.lots,
             reason: CloseSkipReason::SpotInstrument,
@@ -555,6 +576,7 @@ pub fn plan_close_position(
         if !split_oversize {
             return ClosePositionPlan::Skipped(SkippedPosition {
                 instrument: position.instrument,
+                position_side: position.position_side,
                 symbol: Some(meta.symbol.clone()),
                 lots: position.lots,
                 reason: CloseSkipReason::ExceedsMaxQty,
@@ -570,6 +592,7 @@ pub fn plan_close_position(
                 side,
                 qty: Lots(chunk),
                 reduce_only: true,
+                position_side: position.position_side,
             });
             remaining = remaining.saturating_sub(chunk);
         }
@@ -581,6 +604,7 @@ pub fn plan_close_position(
         side,
         qty: Lots(size),
         reduce_only: true,
+        position_side: position.position_side,
     }])
 }
 
@@ -698,6 +722,7 @@ pub fn build_tp_sl_tickets(req: &TpSlRequest) -> Result<Vec<TriggerTicket>> {
             price: None,
             tif: None,
             reduce_only: true,
+            position_side: req.position_side,
         });
     }
     if let Some(level) = req.sl_level {
@@ -712,6 +737,7 @@ pub fn build_tp_sl_tickets(req: &TpSlRequest) -> Result<Vec<TriggerTicket>> {
             price: None,
             tif: None,
             reduce_only: true,
+            position_side: req.position_side,
         });
     }
     Ok(tickets)
@@ -851,6 +877,27 @@ impl<'a> RestTrading<'a> {
         instrument: u32,
         split_oversize: bool,
     ) -> Result<ClosePositionResult> {
+        self.close_position_leg(instrument, None, split_oversize)
+            .await
+    }
+
+    /// Closes a specific `(instrument, position_side)` leg via reduce-only market order(s).
+    ///
+    /// When `position_side` is `Some(leg)`, matches only that hedge-mode leg.
+    /// When `position_side` is `None`, closes all open rows matching `instrument`
+    /// (one net position in one-way mode, or both legs in hedge mode).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Http`], [`Error::Api`], [`Error::Json`], or [`Error::Overflow`]
+    /// if fetching state or allocating IDs fails. Individual order rejections are
+    /// recorded in [`ClosePositionResult::failures`].
+    pub async fn close_position_leg(
+        &mut self,
+        instrument: u32,
+        position_side: Option<PositionSide>,
+        split_oversize: bool,
+    ) -> Result<ClosePositionResult> {
         let pos_query = PositionsQuery {
             instrument: Some(instrument),
             ..PositionsQuery::default()
@@ -860,36 +907,64 @@ impl<'a> RestTrading<'a> {
             .retry_read(|| self.rest.instruments(Some("active")))
             .await?;
 
-        let pos = pos_ans
+        let matching: Vec<PositionInput> = pos_ans
             .positions
             .iter()
-            .find(|p| p.instrument == instrument)
+            .filter(|p| {
+                p.instrument == instrument
+                    && (position_side.is_none() || p.position_side == position_side)
+            })
             .map(PositionInput::from)
-            .unwrap_or(PositionInput {
-                instrument,
-                lots: SignedLots(0),
-            });
+            .collect();
         let meta = inst_ans
             .instruments
             .iter()
             .find(|i| i.instrument == instrument)
             .map(InstrumentLimits::from);
 
-        match plan_close_position(&pos, meta.as_ref(), split_oversize) {
-            ClosePositionPlan::Skipped(skip) => Ok(ClosePositionResult {
-                sent: Vec::new(),
-                skipped: Some(skip),
-                failures: Vec::new(),
-            }),
-            ClosePositionPlan::Orders(tickets) => {
-                let (sent, failures) = self.submit_close_tickets(&tickets).await?;
-                Ok(ClosePositionResult {
-                    sent,
-                    skipped: None,
-                    failures,
-                })
+        if matching.is_empty() {
+            let flat = PositionInput {
+                instrument,
+                lots: SignedLots(0),
+                position_side,
+            };
+            return match plan_close_position(&flat, meta.as_ref(), split_oversize) {
+                ClosePositionPlan::Skipped(skip) => Ok(ClosePositionResult {
+                    sent: Vec::new(),
+                    skipped: Some(skip),
+                    failures: Vec::new(),
+                }),
+                ClosePositionPlan::Orders(_) => Ok(ClosePositionResult::default()),
+            };
+        }
+
+        let mut all_tickets = Vec::new();
+        let mut first_skipped = None;
+        for pos in &matching {
+            match plan_close_position(pos, meta.as_ref(), split_oversize) {
+                ClosePositionPlan::Orders(mut tickets) => all_tickets.append(&mut tickets),
+                ClosePositionPlan::Skipped(skip) => {
+                    if first_skipped.is_none() {
+                        first_skipped = Some(skip);
+                    }
+                }
             }
         }
+
+        if all_tickets.is_empty() {
+            return Ok(ClosePositionResult {
+                sent: Vec::new(),
+                skipped: first_skipped,
+                failures: Vec::new(),
+            });
+        }
+
+        let (sent, failures) = self.submit_close_tickets(&all_tickets).await?;
+        Ok(ClosePositionResult {
+            sent,
+            skipped: first_skipped,
+            failures,
+        })
     }
 
     /// Closes all open derivative positions (optionally filtered by `instrument_filter`).
@@ -962,6 +1037,7 @@ impl<'a> RestTrading<'a> {
                 tif: None,
                 post_only: false,
                 reduce_only: ticket.reduce_only,
+                position_side: ticket.position_side,
             };
             match self.rest.place_order(&body).await {
                 Ok(ans) => {
@@ -1352,6 +1428,7 @@ impl<'a> RestTrading<'a> {
             tif,
             reduce_only: ticket.reduce_only,
             oco,
+            position_side: ticket.position_side,
         };
         match self.rest.place_trigger(&body).await {
             Ok(ans) => {
@@ -1395,7 +1472,7 @@ impl RestClient {
         let start_id = opts.start_cl_ord_id.unwrap_or_else(next_auto_cl_ord_id);
         let mut trading = RestTrading::new(self, start_id)?;
         trading
-            .close_position(instrument, opts.split_oversize)
+            .close_position_leg(instrument, opts.position_side, opts.split_oversize)
             .await
     }
 
@@ -1648,6 +1725,7 @@ impl<'a> WsTrading<'a> {
                     tif: Tif::Ioc,
                     post_only: false,
                     reduce_only: ticket.reduce_only,
+                    position_side: ticket.position_side,
                 })
                 .await?;
 
@@ -1978,6 +2056,7 @@ impl<'a> WsTrading<'a> {
                 tif,
                 reduce_only: ticket.reduce_only,
                 oco,
+                position_side: ticket.position_side,
             })
             .await?;
 

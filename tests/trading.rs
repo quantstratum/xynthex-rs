@@ -60,6 +60,7 @@ fn plan_close_position_covers_long_short_flat_spot_dust_oversize_and_unknown() {
         &PositionInput {
             instrument: 1,
             lots: SignedLots(40),
+            position_side: None,
         },
         Some(&perp),
         false,
@@ -80,6 +81,7 @@ fn plan_close_position_covers_long_short_flat_spot_dust_oversize_and_unknown() {
         &PositionInput {
             instrument: 1,
             lots: SignedLots(-25),
+            position_side: None,
         },
         Some(&perp),
         false,
@@ -99,6 +101,7 @@ fn plan_close_position_covers_long_short_flat_spot_dust_oversize_and_unknown() {
         &PositionInput {
             instrument: 1,
             lots: SignedLots(2),
+            position_side: None,
         },
         Some(&perp),
         false,
@@ -118,6 +121,7 @@ fn plan_close_position_covers_long_short_flat_spot_dust_oversize_and_unknown() {
         &PositionInput {
             instrument: 1,
             lots: SignedLots(0),
+            position_side: None,
         },
         Some(&perp),
         false,
@@ -132,6 +136,7 @@ fn plan_close_position_covers_long_short_flat_spot_dust_oversize_and_unknown() {
         &PositionInput {
             instrument: 2,
             lots: SignedLots(10),
+            position_side: None,
         },
         Some(&spot),
         false,
@@ -146,6 +151,7 @@ fn plan_close_position_covers_long_short_flat_spot_dust_oversize_and_unknown() {
         &PositionInput {
             instrument: 99,
             lots: SignedLots(10),
+            position_side: None,
         },
         None,
         false,
@@ -160,6 +166,7 @@ fn plan_close_position_covers_long_short_flat_spot_dust_oversize_and_unknown() {
         &PositionInput {
             instrument: 1,
             lots: SignedLots(250),
+            position_side: None,
         },
         Some(&perp),
         false,
@@ -177,6 +184,7 @@ fn plan_close_position_covers_long_short_flat_spot_dust_oversize_and_unknown() {
         &PositionInput {
             instrument: 1,
             lots: SignedLots(-250),
+            position_side: None,
         },
         Some(&perp),
         true,
@@ -202,18 +210,22 @@ fn plan_close_all_filters_and_aggregates_tickets_and_skips() {
         PositionInput {
             instrument: 1,
             lots: SignedLots(20),
+            position_side: None,
         },
         PositionInput {
             instrument: 2,
             lots: SignedLots(10),
+            position_side: None,
         },
         PositionInput {
             instrument: 3,
             lots: SignedLots(-120),
+            position_side: None,
         },
         PositionInput {
             instrument: 99,
             lots: SignedLots(5),
+            position_side: None,
         },
     ];
 
@@ -243,6 +255,7 @@ fn build_tp_sl_tickets_validates_and_maps_long_and_short_ops() {
         source: TriggerSource::Mark,
         qty: None,
         max_qty: Some(Lots(100)),
+        position_side: None,
     })
     .unwrap();
     assert_eq!(long_both.len(), 2);
@@ -268,6 +281,7 @@ fn build_tp_sl_tickets_validates_and_maps_long_and_short_ops() {
         source: TriggerSource::Last,
         qty: Some(Lots(5)),
         max_qty: None,
+        position_side: None,
     })
     .unwrap();
     assert_eq!(short_both.len(), 2);
@@ -286,6 +300,7 @@ fn build_tp_sl_tickets_validates_and_maps_long_and_short_ops() {
         source: TriggerSource::Mark,
         qty: None,
         max_qty: None,
+        position_side: None,
     })
     .unwrap();
     assert_eq!(tp_only.len(), 1);
@@ -299,6 +314,7 @@ fn build_tp_sl_tickets_validates_and_maps_long_and_short_ops() {
         source: TriggerSource::Mark,
         qty: None,
         max_qty: None,
+        position_side: None,
     })
     .unwrap();
     assert_eq!(sl_only.len(), 1);
@@ -314,6 +330,7 @@ fn build_tp_sl_tickets_validates_and_maps_long_and_short_ops() {
             source: TriggerSource::Mark,
             qty: None,
             max_qty: None,
+            position_side: None,
         })
         .is_err()
     );
@@ -326,6 +343,7 @@ fn build_tp_sl_tickets_validates_and_maps_long_and_short_ops() {
             source: TriggerSource::Mark,
             qty: None,
             max_qty: None,
+            position_side: None,
         })
         .is_err()
     );
@@ -338,6 +356,7 @@ fn build_tp_sl_tickets_validates_and_maps_long_and_short_ops() {
             source: TriggerSource::Mark,
             qty: None,
             max_qty: None,
+            position_side: None,
         })
         .is_err()
     );
@@ -350,6 +369,7 @@ fn build_tp_sl_tickets_validates_and_maps_long_and_short_ops() {
             source: TriggerSource::Mark,
             qty: Some(Lots(11)),
             max_qty: None,
+            position_side: None,
         })
         .is_err()
     );
@@ -362,6 +382,7 @@ fn build_tp_sl_tickets_validates_and_maps_long_and_short_ops() {
             source: TriggerSource::Mark,
             qty: Some(Lots(10)),
             max_qty: Some(Lots(5)),
+            position_side: None,
         })
         .is_err()
     );
@@ -535,6 +556,7 @@ async fn rest_close_position_and_close_all_omit_tif_and_handle_split_spot_dust()
             &CloseOptions {
                 split_oversize: true,
                 start_cl_ord_id: Some(500),
+                position_side: None,
             },
         )
         .await
@@ -646,6 +668,7 @@ async fn rest_place_tp_sl_rolls_back_leg1_when_leg2_is_rejected() {
                 source: TriggerSource::Mark,
                 qty: None,
                 max_qty: None,
+                position_side: None,
             },
             Some(1000),
         )
@@ -674,6 +697,7 @@ async fn rest_replace_triggers_happy_and_rejection_preserves_old_triggers() {
         source: TriggerSource::Mark,
         qty: None,
         max_qty: None,
+        position_side: None,
     })
     .unwrap();
 
@@ -773,6 +797,7 @@ async fn rest_place_triggers_again_handles_mixed_groups_invalid_sizes_and_rollba
         source: TriggerSource::Mark,
         qty: None,
         max_qty: None,
+        position_side: None,
     })
     .unwrap();
     let pair = build_tp_sl_tickets(&TpSlRequest {
@@ -783,6 +808,7 @@ async fn rest_place_triggers_again_handles_mixed_groups_invalid_sizes_and_rollba
         source: TriggerSource::Mark,
         qty: None,
         max_qty: None,
+        position_side: None,
     })
     .unwrap();
     let triple = vec![single[0], single[0], single[0]];
@@ -918,10 +944,12 @@ async fn ws_close_all_sends_ioc_tif_buffers_heartbeats_and_records_rejects() {
         PositionInput {
             instrument: 1,
             lots: SignedLots(80),
+            position_side: None,
         },
         PositionInput {
             instrument: 2,
             lots: SignedLots(10),
+            position_side: None,
         },
     ];
 
@@ -1083,6 +1111,7 @@ async fn ws_place_tp_sl_sends_empty_tif_and_rolls_back_leg1_on_leg2_reject() {
             source: TriggerSource::Mark,
             qty: None,
             max_qty: None,
+            position_side: None,
         })
         .await
         .unwrap();
@@ -1130,6 +1159,7 @@ async fn ws_replace_triggers_and_place_triggers_again_end_to_end() {
         source: TriggerSource::Mark,
         qty: None,
         max_qty: None,
+        position_side: None,
     })
     .unwrap();
 
@@ -1343,4 +1373,114 @@ async fn rest_trading_never_retries_503_on_order_write() {
         .filter(|(m, p)| m == "POST" && p == "/api/v1/orders")
         .count();
     assert_eq!(post_count, 1, "POST /api/v1/orders must never be retried");
+}
+
+#[test]
+fn hedge_mode_planner_handles_both_legs_of_same_instrument_and_tp_sl_position_side() {
+    use xynthex_rs::PositionSide;
+
+    let instruments = vec![perp_limits(1, "XYZ-PERP", 1, 100)];
+    let positions = vec![
+        PositionInput {
+            instrument: 1,
+            lots: SignedLots(12),
+            position_side: Some(PositionSide::Long),
+        },
+        PositionInput {
+            instrument: 1,
+            lots: SignedLots(-8),
+            position_side: Some(PositionSide::Short),
+        },
+    ];
+
+    let plan = plan_close_all(&positions, &instruments, Some(1), false);
+    assert!(plan.skipped.is_empty());
+    assert_eq!(plan.tickets.len(), 2);
+
+    assert_eq!(plan.tickets[0].instrument, 1);
+    assert_eq!(plan.tickets[0].side, Side::Sell);
+    assert_eq!(plan.tickets[0].qty, Lots(12));
+    assert_eq!(plan.tickets[0].position_side, Some(PositionSide::Long));
+
+    assert_eq!(plan.tickets[1].instrument, 1);
+    assert_eq!(plan.tickets[1].side, Side::Buy);
+    assert_eq!(plan.tickets[1].qty, Lots(8));
+    assert_eq!(plan.tickets[1].position_side, Some(PositionSide::Short));
+
+    let tp_sl = build_tp_sl_tickets(&TpSlRequest {
+        instrument: 1,
+        position_lots: SignedLots(-8),
+        tp_level: Some(Ticks(9_500)),
+        sl_level: Some(Ticks(10_500)),
+        source: TriggerSource::Mark,
+        qty: None,
+        max_qty: None,
+        position_side: Some(PositionSide::Short),
+    })
+    .unwrap();
+    assert_eq!(tp_sl.len(), 2);
+    assert_eq!(tp_sl[0].position_side, Some(PositionSide::Short));
+    assert_eq!(tp_sl[1].position_side, Some(PositionSide::Short));
+}
+
+#[tokio::test]
+async fn rest_trading_close_position_in_hedge_mode_propagates_position_side_for_both_legs() {
+    use xynthex_rs::PositionSide;
+
+    let posted_bodies: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let posted_srv = Arc::clone(&posted_bodies);
+
+    // 1x GET positions + 1x GET instruments + 2x POST orders (long leg + short leg)
+    let (base, _recorded, handle) = spawn_http_router(4, move |method, path, body| {
+        if method == "GET" && path.starts_with("/api/v1/positions") {
+            let ans = json!({
+                "seq": "20", "t": "2000",
+                "positions": [
+                    {"positionId": "1:long", "instrument": 1, "positionSide": "long", "lots": "5", "basis": "500", "realised": "0", "fees": "0", "funding": "0"},
+                    {"positionId": "1:short", "instrument": 1, "positionSide": "short", "lots": "-3", "basis": "-300", "realised": "0", "fees": "0", "funding": "0"}
+                ],
+                "next": null
+            });
+            ("200 OK", ans.to_string())
+        } else if method == "GET" && path.starts_with("/api/v1/instruments") {
+            ("200 OK", sample_instruments_json())
+        } else if method == "POST" && path == "/api/v1/orders" {
+            let parsed: Value = serde_json::from_str(body).unwrap();
+            let cl = parsed["clOrdId"].as_str().unwrap().to_owned();
+            posted_srv.lock().unwrap().push(parsed);
+            (
+                "200 OK",
+                json!({"outcome": "accepted", "orderId": "900", "clOrdId": cl, "reports": []})
+                    .to_string(),
+            )
+        } else {
+            panic!("unexpected request: {method} {path}");
+        }
+    })
+    .await;
+
+    let client = RestClient::new(base, Some("tok")).unwrap();
+    let res = client
+        .close_position(
+            1,
+            &CloseOptions {
+                split_oversize: false,
+                start_cl_ord_id: Some(700),
+                position_side: None,
+            },
+        )
+        .await
+        .unwrap();
+    handle.await.unwrap();
+
+    assert_eq!(res.sent.len(), 2);
+    assert_eq!(res.sent[0].ticket.position_side, Some(PositionSide::Long));
+    assert_eq!(res.sent[1].ticket.position_side, Some(PositionSide::Short));
+
+    let bodies = posted_bodies.lock().unwrap();
+    assert_eq!(bodies.len(), 2);
+    assert_eq!(bodies[0]["side"], "sell");
+    assert_eq!(bodies[0]["positionSide"], "long");
+    assert_eq!(bodies[1]["side"], "buy");
+    assert_eq!(bodies[1]["positionSide"], "short");
 }

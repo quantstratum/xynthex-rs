@@ -3,7 +3,7 @@
 [![License](https://img.shields.io/badge/license-MIT-blue)](./LICENSE)
 [![Crates.io](https://img.shields.io/crates/v/xynthex-rs)](https://crates.io/crates/xynthex-rs)
 [![Release](https://img.shields.io/github/v/release/quantstratum/xynthex-rs)](https://github.com/quantstratum/xynthex-rs/releases)
-[![Xynthex Server](https://img.shields.io/badge/xynthex%20server-v1.2.62-purple)](https://github.com/quantstratum/xynthex/releases/tag/v1.2.62)
+[![Xynthex Server](https://img.shields.io/badge/xynthex%20server-v1.2.76-purple)](https://github.com/quantstratum/xynthex/releases/tag/v1.2.76)
 [![Rust](https://img.shields.io/badge/rust-1.100.1%2B-orange.svg)](./rust-toolchain.toml)
 [![Stars](https://img.shields.io/github/stars/quantstratum/xynthex-rs.svg)](https://github.com/quantstratum/xynthex-rs/stargazers)
 [![Issues](https://img.shields.io/github/issues/quantstratum/xynthex-rs.svg)](https://github.com/quantstratum/xynthex-rs/issues)
@@ -23,6 +23,7 @@ The target Xynthex server version is pinned in [`XYNTHEX_VERSION`](./XYNTHEX_VER
 
 | `xynthex-rs` | Xynthex Server | OpenAPI | SBE Schema | FIX 4.4 |
 |---|---|---|---|---|
+| `0.10.x` | `1.2.76` | `1.2.76` (25 trading + 11 auth paths + hedge mode + composite trading) | `22617` v5 / FIXP `2748` v0 | `FIX.4.4` + `77`/`q`/`r`/`20021` |
 | `0.9.x` | `1.2.62` | `1.2.62` (24 trading + 11 auth paths + composite trading) | `22617` v4 / FIXP `2748` v0 | `FIX.4.4` + `q`/`r`/`20021` |
 | `0.8.x` | `1.2.62` | `1.2.62` (24 trading + 11 auth paths + composite trading) | `22617` v4 / FIXP `2748` v0 | `FIX.4.4` + `q`/`r`/`20021` |
 | `0.7.x` | `1.2.61` | `1.2.61` (24 trading + 11 auth paths) | `22617` v4 / FIXP `2748` v0 | `FIX.4.4` + `q`/`r`/`20021` |
@@ -40,14 +41,14 @@ The target Xynthex server version is pinned in [`XYNTHEX_VERSION`](./XYNTHEX_VER
   - **REST API (`RestClient`)**: Public discovery (`/auth/config`, `/api/v1/status`, `/api/v1/openapi.json`), authenticated market data and account queries (current run `/api/v1/run`, paginated run history `/api/v1/runs` via `runs()`, instruments with `InstrumentsAnswer.run_id`, L2 books, trades, candles, index history, marks, funding, reference prices, account summary `/api/v1/account` with `ClosedTotals` (`collateral.closed`), `AccountAnswer.previous_run`, and `SettledRow.at_run_start`, paginated positions and Black-76 Greeks `/api/v1/positions` and `/api/v1/positions/{positionId}`, open triggers, fills with optional `adl` and `runId` filters via `fills(..., run_id)`, equity), and full REST order entry (by `instrument` ID or `NewOrderBody.symbol`), mass cancel, trigger management, and session lifecycle (`/api/v1/orders`, `/api/v1/client-orders/{clOrdId}`, `/api/v1/triggers`, `/api/v1/fills`, `/api/v1/session`).
   - **WebSocket (`WsClient`)**: Full-duplex JSON streaming (`/ws`) for real-time L2 book snapshots and deltas, trades, reference data, account snapshots and `collateral`/`accountSnapshot` frames (including `ClosedTotals` in `collateral.closed`), order-entry sessions (including `openSession` `takeover` / `sessionClosed` `"takenOver"`), order lifecycle (including `postOnly`, `reduceOnly`, and `massCancel`), conditional triggers, and `acctSeq` execution report replay.
   - **FIX 4.4 (`FixClient`)**: Pure-Rust SOH-delimited FIX 4.4 encoder/decoder and async TLS session client (`ACC<account_id>` to `XYNTHEX`) supporting `Logon` with `CancelOnDisconnect (20001)`, `SecurityListRequest`, `NewOrderSingle` (with `ExecInst (18)` post-only/reduce-only and `OcoGroup (20021)`), `OrderCancelReplaceRequest`, `OrderCancelRequest`, `OrderMassCancelRequest (q)` / `OrderMassCancelReport (r)`, `AccountReportRequest (U1)`, heartbeats, and `Logout`.
-  - **SBE Market Data (`SbeMdClient`)**: Length-prefixed (`u32` LE) SBE 1.0 (`schemaId = 22617`, `version = 4`, templates `1..=24`) binary feed client over TLS for ultra-low-latency L2 books, trades, marks, funding, and reference snapshots.
-  - **SBE Order Entry / FIXP (`SbeOeClient`)**: SOFH (`0xEB50`) + FIXP (`schemaId = 2748`, `version = 0`) + SBE 1.0 (`schemaId = 22617`, `version = 4`, templates `100..=130`) binary order-entry client with automated `Negotiate -> Establish` handshake, `NewOrder (101)` `execInst` flags, `MassCancel (107)` / `MassCancelReport (130)`, trigger management, sequence heartbeats, and graceful `Terminate`.
+  - **SBE Market Data (`SbeMdClient`)**: Length-prefixed (`u32` LE) SBE 1.0 (`schemaId = 22617`, `version = 5`, templates `1..=24`) binary feed client over TLS for ultra-low-latency L2 books, trades, marks, funding, and reference snapshots.
+  - **SBE Order Entry / FIXP (`SbeOeClient`)**: SOFH (`0xEB50`) + FIXP (`schemaId = 2748`, `version = 0`) + SBE 1.0 (`schemaId = 22617`, `version = 5`, templates `100..=130`) binary order-entry client with automated `Negotiate -> Establish` handshake, `NewOrder (101)` `execInst` flags (including hedge-mode leg bits), `PlaceTrigger (105)` `positionSide`, `MassCancel (107)` / `MassCancelReport (130)`, backward-compatible v4/v5 decoding, sequence heartbeats, and graceful `Terminate`.
 - **Memory-Safe & Pure Rust (`#![forbid(unsafe_code)]`)**:
   - Zero `unsafe` blocks anywhere in the crate; TLS is handled in pure Rust via `rustls` (`aws-lc-rs` + `webpki-roots`), `tokio-rustls`, `tokio-tungstenite`, and `reqwest`.
 - **Zero `f64` Exact Fixed-Point Numeric Model**:
   - All monetary and book quantities are represented as exact integer types (`Ticks(u128)`, `Lots(u64)`, `SignedLots(i64)`, `CashQuanta(i128)`, and `Dec128 { lo, hi, scale }`) with lossless JSON string-integer serialization and exact little-endian SBE composites.
-- **Unified S1 Reason Codes (`ReasonCode`, `0..=34`)**:
-  - Shared `#[repr(u16)]` `ReasonCode` enum (including `PostOnlyWouldCross`, `ReduceOnlyWouldIncrease`, and `UnknownPosition`) and `CancelReason` (`0..=12`, including `ReduceOnly`, `Expired`, and `PriceBand`) with canonical string and numeric mappings consistent across REST, WebSocket, FIX 4.4, SBE-MD, and SBE-OE.
+- **Unified S1 Reason Codes (`ReasonCode`, `0..=35`)**:
+  - Shared `#[repr(u16)]` `ReasonCode` enum (including `PostOnlyWouldCross`, `ReduceOnlyWouldIncrease`, `UnknownPosition`, and `PositionSide`), `TriggerReject` (`0..=8`), and `CancelReason` (`0..=12`, including `ReduceOnly`, `Expired`, and `PriceBand`) with canonical string and numeric mappings consistent across REST, WebSocket, FIX 4.4, SBE-MD, and SBE-OE.
 - **Strict No-Panic Library Discipline**:
   - Enforced via Cargo lints: `missing_docs = "deny"`, `unwrap_used = "deny"`, `expect_used = "deny"`, `indexing_slicing = "deny"`, `panic = "deny"`, `todo = "deny"`, `unimplemented = "deny"`, `dbg_macro = "deny"`, `print_stdout = "deny"`, and `print_stderr = "deny"`. All failures surface through the typed `#[non_exhaustive]` `Error` enum.
 
@@ -81,10 +82,10 @@ flowchart LR
 | `xynthex_rs::rest` (`src/rest.rs`) | Async `RestClient` and typed request/response models for `/auth/config` and `/api/v1/*` (market data, account, positions, Greeks, orders, mass cancel, triggers, fills, session) | `#![forbid(unsafe_code)]` |
 | `xynthex_rs::ws` (`src/ws.rs`) | Async `WsClient`, `WsCloseInfo`, `WsScope`, `NewOrderRequest`, `ClientMessage`, `ServerMessage`, and `PlaceTriggerParams` | `#![forbid(unsafe_code)]` |
 | `xynthex_rs::fix` (`src/fix.rs`) | Async `FixClient`, `FixMessage`, `FixMsgType`, SOH framing, `BodyLength` and `CheckSum` validation | `#![forbid(unsafe_code)]` |
-| `xynthex_rs::sbe::codec` (`src/sbe/codec.rs`) | 6-byte BE SOFH (`0xEB50`), 4-byte LE MD framing, 8-byte SBE header (`SCHEMA_VERSION_APP = 4`), and bounds-checked readers/writers | `#![forbid(unsafe_code)]` |
+| `xynthex_rs::sbe::codec` (`src/sbe/codec.rs`) | 6-byte BE SOFH (`0xEB50`), 4-byte LE MD framing, 8-byte SBE header (`SCHEMA_VERSION_APP = 5`), and bounds-checked readers/writers | `#![forbid(unsafe_code)]` |
 | `xynthex_rs::sbe::fixp` (`src/sbe/fixp.rs`) | All 17 FIXP session templates (`schemaId = 2748`, `version = 0`) and `FlowType` | `#![forbid(unsafe_code)]` |
-| `xynthex_rs::sbe::md` (`src/sbe/md.rs`) | SBE Market Data templates (`1..=24`, `schemaId = 22617` v4) and async `SbeMdClient` | `#![forbid(unsafe_code)]` |
-| `xynthex_rs::sbe::oe` (`src/sbe/oe.rs`) | SBE Order Entry templates (`100..=130`, `schemaId = 22617` v4), `SbePlaceTrigger`, and async `SbeOeClient` | `#![forbid(unsafe_code)]` |
+| `xynthex_rs::sbe::md` (`src/sbe/md.rs`) | SBE Market Data templates (`1..=24`, `schemaId = 22617` v5) and async `SbeMdClient` | `#![forbid(unsafe_code)]` |
+| `xynthex_rs::sbe::oe` (`src/sbe/oe.rs`) | SBE Order Entry templates (`100..=130`, `schemaId = 22617` v5, v4-compatible decoding), `SbePlaceTrigger`, and async `SbeOeClient` | `#![forbid(unsafe_code)]` |
 
 ## Live Public Instance & Endpoints
 
@@ -125,7 +126,7 @@ Or add `xynthex-rs` directly to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-xynthex-rs = "0.9"
+xynthex-rs = "0.10"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
 ```
 
@@ -582,7 +583,7 @@ xynthex-rs/
 │   ├── fix.rs            # Async FIX 4.4 TLS client and SOH encoder/decoder
 │   └── sbe/
 │       ├── mod.rs        # SBE module root
-│       ├── codec.rs      # SOFH (0xEB50), 4B LE framing, 8B SBE header (v4), composites
+│       ├── codec.rs      # SOFH (0xEB50), 4B LE framing, 8B SBE header (v5), composites
 │       ├── fixp.rs       # FIXP session templates (schema 2748 v0)
 │       ├── md.rs         # SBE Market Data templates (1..=24) and async SbeMdClient
 │       └── oe.rs         # SBE Order Entry templates (100..=130) and async SbeOeClient
@@ -593,6 +594,39 @@ xynthex-rs/
 ├── clippy.toml
 ├── rust-toolchain.toml
 └── LICENSE
+```
+
+## Hedge Mode
+
+Xynthex `1.2.76` adds hedge mode across REST, WebSocket, FIX 4.4 (`PositionEffect (77)`), and SBE schema `22617` v5 (`ExecInst` bits `0x04`/`0x08` and `positionSide`). In hedge mode an account can hold separate long and short legs on the same derivative instrument; every derivative order and trigger names its leg via `PositionSide::Long` or `PositionSide::Short`.
+
+```rust,no_run
+use xynthex_rs::rest::{NewOrderBody, RestClient};
+use xynthex_rs::types::{Lots, OrderType, PositionMode, PositionSide, Side};
+
+async fn hedge_example(rest: &RestClient) -> xynthex_rs::Result<()> {
+    // Switch the account into hedge mode (requires no open derivative positions, orders, or triggers).
+    let mode = rest.set_position_mode(PositionMode::Hedge).await?;
+    assert_eq!(mode.mode, PositionMode::Hedge);
+
+    // Open a short leg on XYZ-PERP.
+    let _ans = rest
+        .place_order(&NewOrderBody {
+            cl_ord_id: 501,
+            instrument: None,
+            symbol: Some("XYZ-PERP".to_owned()),
+            side: Side::Sell,
+            qty: Lots(1),
+            ord_type: OrderType::Market,
+            price: None,
+            tif: None,
+            post_only: false,
+            reduce_only: false,
+            position_side: Some(PositionSide::Short),
+        })
+        .await?;
+    Ok(())
+}
 ```
 
 ## Building & Verification

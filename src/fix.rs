@@ -14,8 +14,8 @@ use tokio_rustls::client::TlsStream;
 
 use crate::error::{Error, Result};
 use crate::types::{
-    ExecInst, FixOrdType, Lots, MassCancelScope, Side, Tif, TriggerSource, connect_tls,
-    read_frame_with_liveness,
+    ExecInst, FixOrdType, Lots, MassCancelScope, PositionSide, Side, Tif, TriggerSource,
+    connect_tls, read_frame_with_liveness,
 };
 
 /// FIX 4.4 BeginString value (`8=FIX.4.4`).
@@ -125,6 +125,27 @@ impl FixMessage {
             .filter(|(t, _)| *t == tag)
             .map(|(_, v)| v.as_str())
             .collect()
+    }
+
+    /// Returns the raw `PositionEffect (77)` tag value (`"O"` or `"C"`), if present.
+    #[must_use]
+    #[inline]
+    pub fn position_effect(&self) -> Option<&str> {
+        self.get(77)
+    }
+
+    /// Derives the hedge-mode [`PositionSide`] from `Side (54)` and `PositionEffect (77)`.
+    ///
+    /// Returns `None` when tag `54` or tag `77` is absent or unrecognized.
+    #[must_use]
+    pub fn position_side(&self) -> Option<PositionSide> {
+        let side = match self.get(54)? {
+            "1" => Side::Buy,
+            "2" => Side::Sell,
+            _ => return None,
+        };
+        let effect = self.get(77)?;
+        PositionSide::from_fix_side_and_effect(side, effect)
     }
 }
 
@@ -571,6 +592,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin> FixClient<S> {
     /// `price` and `stop_px` are exact decimal USDC strings (multiples of `tick`).
     /// `exec_inst` encodes `ExecInst (18)` (`"6"` post-only, `"E"` reduce-only, `"6 E"` both).
     /// `oco_group` encodes `OcoGroup (20021)` on conditional trigger orders when `Some(g)` (`g != 0`).
+    /// `position_side` encodes `PositionEffect (77)` (`"O"` or `"C"`) right after `Side (54)`
+    /// when `Some(leg)`, and omits tag `77` when `None`.
     ///
     /// # Errors
     ///
@@ -591,6 +614,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> FixClient<S> {
         exec_inst: ExecInst,
         trigger_source: Option<TriggerSource>,
         oco_group: Option<u64>,
+        position_side: Option<PositionSide>,
     ) -> Result<()> {
         if let Some(err) = self.closed_error() {
             return Err(err);
@@ -609,6 +633,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> FixClient<S> {
             exec_inst,
             trigger_source,
             oco_group,
+            position_side,
             &utc_timestamp_now(),
         )?;
         self.send_raw("D", &body).await
@@ -874,6 +899,7 @@ fn build_new_order_single_body(
     exec_inst: ExecInst,
     trigger_source: Option<TriggerSource>,
     oco_group: Option<u64>,
+    position_side: Option<PositionSide>,
     transact_time: &str,
 ) -> Result<Vec<(u32, String)>> {
     if cl_ord_id == 0 {
@@ -885,7 +911,7 @@ fn build_new_order_single_body(
         ));
     }
 
-    let mut body = Vec::with_capacity(16);
+    let mut body = Vec::with_capacity(17);
     body.push((11, cl_ord_id.to_string()));
     body.push((1, account_id.to_string()));
     if let Some(sym) = symbol {
@@ -896,6 +922,9 @@ fn build_new_order_single_body(
         body.push((22, "8".to_owned()));
     }
     body.push((54, side.to_fix().to_owned()));
+    if let Some(leg) = position_side {
+        body.push((77, leg.to_fix_position_effect_str(side).to_owned()));
+    }
     body.push((60, transact_time.to_owned()));
     body.push((38, qty.as_u64().to_string()));
     body.push((40, ord_type.to_fix().to_owned()));
@@ -1057,9 +1086,11 @@ mod tests {
             ExecInst {
                 post_only: true,
                 reduce_only: true,
+                position_side: None,
             },
             None,
             Some(77),
+            None,
             "20261215-06:00:00.000",
         )
         .unwrap();
@@ -1074,6 +1105,7 @@ mod tests {
         let msg = decode_message(&raw).unwrap();
         assert_eq!(msg.get(18), Some("6 E"));
         assert_eq!(msg.get(20021), Some("77"));
+        assert_eq!(msg.get(77), None);
 
         let post_only_body = build_new_order_single_body(
             42,
@@ -1089,6 +1121,7 @@ mod tests {
             ExecInst::POST_ONLY,
             None,
             Some(0),
+            None,
             "20261215-06:00:00.000",
         )
         .unwrap();
@@ -1103,6 +1136,84 @@ mod tests {
         let post_only_msg = decode_message(&post_only_raw).unwrap();
         assert_eq!(post_only_msg.get(18), Some("6"));
         assert_eq!(post_only_msg.get(20021), None);
+        assert_eq!(post_only_msg.get(77), None);
+    }
+
+    #[test]
+    fn fix_position_effect_tag_77_encodes_and_decodes_all_hedge_legs() {
+        let cases = [
+            (Side::Buy, PositionSide::Long, "O"),
+            (Side::Buy, PositionSide::Short, "C"),
+            (Side::Sell, PositionSide::Long, "C"),
+            (Side::Sell, PositionSide::Short, "O"),
+        ];
+        for (idx, (side, leg, expected_77)) in cases.into_iter().enumerate() {
+            let body = build_new_order_single_body(
+                42,
+                2000 + u64::try_from(idx).unwrap(),
+                Some("XYZ-PERP"),
+                None,
+                side,
+                Lots(2),
+                FixOrdType::Market,
+                None,
+                None,
+                None,
+                ExecInst::NONE,
+                None,
+                None,
+                Some(leg),
+                "20261215-06:00:00.000",
+            )
+            .unwrap();
+            // Tag 77 must appear immediately after Side (54).
+            let pos_54 = body.iter().position(|(t, _)| *t == 54).unwrap();
+            assert_eq!(body[pos_54 + 1], (77, expected_77.to_owned()));
+
+            let raw = encode_message(
+                "D",
+                10 + u64::try_from(idx).unwrap(),
+                "ACC42",
+                FIX_TARGET_COMP_ID,
+                "20261215-06:00:00.000",
+                &body,
+            );
+            let msg = decode_message(&raw).unwrap();
+            assert_eq!(msg.position_effect(), Some(expected_77));
+            assert_eq!(msg.position_side(), Some(leg));
+
+            // Decode ExecutionReport (8) carrying tag 54 + tag 77.
+            let er_raw = encode_message(
+                "8",
+                20 + u64::try_from(idx).unwrap(),
+                FIX_TARGET_COMP_ID,
+                "ACC42",
+                "20261215-06:00:00.001",
+                &[
+                    (37, "900".to_owned()),
+                    (11, "2000".to_owned()),
+                    (54, side.to_fix().to_owned()),
+                    (77, expected_77.to_owned()),
+                ],
+            );
+            let er = decode_message(&er_raw).unwrap();
+            assert_eq!(er.msg_type, FixMsgType::ExecutionReport);
+            assert_eq!(er.position_effect(), Some(expected_77));
+            assert_eq!(er.position_side(), Some(leg));
+        }
+
+        // One-way ExecutionReport without tag 77 returns None.
+        let one_way_er = encode_message(
+            "8",
+            30,
+            FIX_TARGET_COMP_ID,
+            "ACC42",
+            "20261215-06:00:00.002",
+            &[(37, "901".to_owned()), (54, "1".to_owned())],
+        );
+        let decoded_one_way = decode_message(&one_way_er).unwrap();
+        assert_eq!(decoded_one_way.position_effect(), None);
+        assert_eq!(decoded_one_way.position_side(), None);
     }
 
     #[test]
@@ -1228,6 +1339,7 @@ mod tests {
                 ExecInst::NONE,
                 None,
                 None,
+                None,
             )
             .await
             .unwrap_err();
@@ -1300,6 +1412,7 @@ mod tests {
                 None,
                 Some(Tif::Gtc),
                 ExecInst::NONE,
+                None,
                 None,
                 None,
             )
@@ -1383,6 +1496,7 @@ mod tests {
                 None,
                 Some(Tif::Gtc),
                 ExecInst::NONE,
+                None,
                 None,
                 None,
             )
@@ -1654,6 +1768,7 @@ mod tests {
                 None,
                 Some(Tif::Gtc),
                 ExecInst::NONE,
+                None,
                 None,
                 None,
             )

@@ -22,7 +22,8 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 
 use crate::error::{Error, Result};
 use crate::types::{
-    CodMode, Lots, OrderLookupBy, OrderType, Side, Ticks, Tif, TriggerOp, TriggerSource, str_num,
+    CodMode, Lots, OrderLookupBy, OrderType, PositionMode, PositionModeRejectReason, PositionSide,
+    Side, Ticks, Tif, TriggerOp, TriggerSource, str_num,
 };
 
 /// WebSocket protocol version sent in `hello`.
@@ -180,6 +181,9 @@ pub enum ClientMessage {
         /// Reduce-only constraint (omitted when false).
         #[serde(default, skip_serializing_if = "is_false")]
         reduce_only: bool,
+        /// Optional position leg in hedge mode (`long` or `short`; omitted when `None`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        position_side: Option<PositionSide>,
     },
     /// Cancel open orders (and optionally triggers) matching scope and side.
     MassCancel {
@@ -305,6 +309,9 @@ pub enum ClientMessage {
             deserialize_with = "str_num::deserialize_u64"
         )]
         oco: u64,
+        /// Optional position leg in hedge mode (`long` or `short`; omitted when `None`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        position_side: Option<PositionSide>,
     },
     /// Cancel an active conditional trigger by `clOrdId`.
     CancelTrigger {
@@ -320,6 +327,17 @@ pub enum ClientMessage {
             deserialize_with = "str_num::deserialize_u64"
         )]
         cl_ord_id: u64,
+    },
+    /// Change the account's position mode (`oneWay` or `hedge`).
+    SetPositionMode {
+        /// Client request correlation ID.
+        #[serde(
+            serialize_with = "str_num::serialize_u64",
+            deserialize_with = "str_num::deserialize_u64"
+        )]
+        req_id: u64,
+        /// Target position mode (`oneWay` or `hedge`).
+        mode: PositionMode,
     },
 }
 
@@ -428,6 +446,10 @@ pub enum ServerMessage {
     Settled(Value),
     /// Collateral / cash balance update (`collateral`).
     Collateral(Value),
+    /// Account position mode changed report (`positionModeChanged`).
+    PositionModeChanged(Value),
+    /// Account position mode change rejected report (`positionModeRejected`).
+    PositionModeRejected(Value),
 }
 
 /// Typed view of a server WebSocket `error` frame ([`ServerMessage::Error`]).
@@ -463,6 +485,92 @@ pub struct WsErrorFrame {
     pub cl_ord_id: Option<u64>,
 }
 
+/// Typed view of a server WebSocket `positionModeChanged` report
+/// ([`ServerMessage::PositionModeChanged`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub struct WsPositionModeChanged {
+    /// Per-account monotonic sequence number (`acctSeq`).
+    #[serde(default, with = "str_num::opt_u64_serde")]
+    pub acct_seq: Option<u64>,
+    /// Core input sequence number (`seq`).
+    #[serde(default, with = "str_num::opt_u64_serde")]
+    pub seq: Option<u64>,
+    /// Output index within the core input (`index`).
+    #[serde(default)]
+    pub index: Option<u32>,
+    /// Logical timestamp in nanoseconds (`t`).
+    #[serde(default, with = "str_num::opt_u64_serde")]
+    pub t: Option<u64>,
+    /// Owner session ID (`0` for account-wide position mode changes).
+    #[serde(default)]
+    pub session: Option<u32>,
+    /// Whether this report was replayed.
+    #[serde(default)]
+    pub replayed: Option<bool>,
+    /// Originating request correlation ID (`reqRef`).
+    #[serde(
+        default,
+        rename = "reqRef",
+        skip_serializing_if = "Option::is_none",
+        with = "str_num::opt_u64_serde"
+    )]
+    pub req_ref: Option<u64>,
+    /// Originating session ID (`reqSession`).
+    #[serde(
+        default,
+        rename = "reqSession",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub req_session: Option<u32>,
+    /// Active account position mode (`oneWay` or `hedge`).
+    pub mode: PositionMode,
+}
+
+/// Typed view of a server WebSocket `positionModeRejected` report
+/// ([`ServerMessage::PositionModeRejected`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub struct WsPositionModeRejected {
+    /// Per-account monotonic sequence number (`acctSeq`).
+    #[serde(default, with = "str_num::opt_u64_serde")]
+    pub acct_seq: Option<u64>,
+    /// Core input sequence number (`seq`).
+    #[serde(default, with = "str_num::opt_u64_serde")]
+    pub seq: Option<u64>,
+    /// Output index within the core input (`index`).
+    #[serde(default)]
+    pub index: Option<u32>,
+    /// Logical timestamp in nanoseconds (`t`).
+    #[serde(default, with = "str_num::opt_u64_serde")]
+    pub t: Option<u64>,
+    /// Owner session ID.
+    #[serde(default)]
+    pub session: Option<u32>,
+    /// Whether this report was replayed.
+    #[serde(default)]
+    pub replayed: Option<bool>,
+    /// Originating request correlation ID (`reqRef`).
+    #[serde(
+        default,
+        rename = "reqRef",
+        skip_serializing_if = "Option::is_none",
+        with = "str_num::opt_u64_serde"
+    )]
+    pub req_ref: Option<u64>,
+    /// Originating session ID (`reqSession`).
+    #[serde(
+        default,
+        rename = "reqSession",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub req_session: Option<u32>,
+    /// Structured rejection reason (`OpenPosition`, `LiveOrder`, `OpenTrigger`, `UnknownAccount`).
+    pub reason: PositionModeRejectReason,
+}
+
 impl ServerMessage {
     /// Parses a [`ServerMessage::Error`] payload into a typed [`WsErrorFrame`].
     ///
@@ -474,6 +582,40 @@ impl ServerMessage {
     pub fn as_error_frame(&self) -> Option<Result<WsErrorFrame>> {
         match self {
             Self::Error(val) => Some(serde_json::from_value(val.clone()).map_err(Error::from)),
+            _ => None,
+        }
+    }
+
+    /// Parses a [`ServerMessage::PositionModeChanged`] payload into a typed
+    /// [`WsPositionModeChanged`].
+    ///
+    /// Returns `None` if `self` is not [`ServerMessage::PositionModeChanged`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Json`] if the payload does not match [`WsPositionModeChanged`].
+    pub fn as_position_mode_changed(&self) -> Option<Result<WsPositionModeChanged>> {
+        match self {
+            Self::PositionModeChanged(val) => {
+                Some(serde_json::from_value(val.clone()).map_err(Error::from))
+            }
+            _ => None,
+        }
+    }
+
+    /// Parses a [`ServerMessage::PositionModeRejected`] payload into a typed
+    /// [`WsPositionModeRejected`].
+    ///
+    /// Returns `None` if `self` is not [`ServerMessage::PositionModeRejected`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Json`] if the payload does not match [`WsPositionModeRejected`].
+    pub fn as_position_mode_rejected(&self) -> Option<Result<WsPositionModeRejected>> {
+        match self {
+            Self::PositionModeRejected(val) => {
+                Some(serde_json::from_value(val.clone()).map_err(Error::from))
+            }
             _ => None,
         }
     }
@@ -512,6 +654,8 @@ pub struct NewOrderRequest {
     pub post_only: bool,
     /// Reduce-only constraint (omitted on the wire when false).
     pub reduce_only: bool,
+    /// Optional position leg in hedge mode (`long` or `short`; omitted on the wire when `None`).
+    pub position_side: Option<PositionSide>,
 }
 
 /// Parameters for [`WsClient::place_trigger`].
@@ -544,6 +688,8 @@ pub struct PlaceTriggerParams {
     /// Shared OCO group identifier across linked trigger legs (`0` if none).
     /// Manually cancelling one leg does not cancel the other leg.
     pub oco: u64,
+    /// Optional position leg in hedge mode (`long` or `short`; omitted on the wire when `None`).
+    pub position_side: Option<PositionSide>,
 }
 
 type WsSink = SplitSink<WebSocketStream<MaybeTlsStream<TcpStream>>, Message>;
@@ -1078,6 +1224,7 @@ impl WsClient {
             tif: req.tif,
             post_only: req.post_only,
             reduce_only: req.reduce_only,
+            position_side: req.position_side,
         })
         .await
     }
@@ -1185,6 +1332,7 @@ impl WsClient {
             tif: tif_str,
             reduce_only: params.reduce_only,
             oco: params.oco,
+            position_side: params.position_side,
         })
         .await
     }
@@ -1196,6 +1344,19 @@ impl WsClient {
     /// Returns [`Error::Json`] or [`Error::WebSocket`].
     pub async fn cancel_trigger(&mut self, req_id: u64, cl_ord_id: u64) -> Result<()> {
         self.send_message(&ClientMessage::CancelTrigger { req_id, cl_ord_id })
+            .await
+    }
+
+    /// Requests a position mode change (`oneWay` or `hedge`).
+    ///
+    /// The server responds with [`ServerMessage::PositionModeChanged`] or
+    /// [`ServerMessage::PositionModeRejected`] referencing `req_id` in `reqRef`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Json`] or [`Error::WebSocket`].
+    pub async fn set_position_mode(&mut self, req_id: u64, mode: PositionMode) -> Result<()> {
+        self.send_message(&ClientMessage::SetPositionMode { req_id, mode })
             .await
     }
 
@@ -1294,6 +1455,7 @@ mod tests {
             tif: Tif::Gtc,
             post_only: false,
             reduce_only: false,
+            position_side: None,
         })
         .unwrap();
         assert_eq!(new_ord["type"], "newOrder");
@@ -1305,6 +1467,7 @@ mod tests {
         assert_eq!(new_ord["tif"], "gtc");
         assert!(new_ord.get("postOnly").is_none());
         assert!(new_ord.get("reduceOnly").is_none());
+        assert!(new_ord.get("positionSide").is_none());
 
         let flagged_ord = serde_json::to_value(&ClientMessage::NewOrder {
             req_id: 2,
@@ -1317,10 +1480,12 @@ mod tests {
             tif: Tif::Gtc,
             post_only: true,
             reduce_only: true,
+            position_side: Some(PositionSide::Short),
         })
         .unwrap();
         assert_eq!(flagged_ord["postOnly"], true);
         assert_eq!(flagged_ord["reduceOnly"], true);
+        assert_eq!(flagged_ord["positionSide"], "short");
 
         let mc = serde_json::to_value(&ClientMessage::MassCancel {
             req_id: 99,
@@ -1481,6 +1646,44 @@ mod tests {
         );
     }
 
+    #[test]
+    fn ws_hedge_mode_frames_serialize_and_deserialize() {
+        let set_mode = serde_json::to_value(&ClientMessage::SetPositionMode {
+            req_id: 77,
+            mode: PositionMode::Hedge,
+        })
+        .unwrap();
+        assert_eq!(set_mode["type"], "setPositionMode");
+        assert_eq!(set_mode["reqId"], "77");
+        assert_eq!(set_mode["mode"], "hedge");
+
+        let changed_raw = r#"{"type":"positionModeChanged","acctSeq":"10","seq":"20","index":0,"t":"1000","session":0,"replayed":false,"reqRef":"77","reqSession":5,"mode":"hedge"}"#;
+        let changed = serde_json::from_str::<ServerMessage>(changed_raw).unwrap();
+        let parsed_changed = changed.as_position_mode_changed().unwrap().unwrap();
+        assert_eq!(parsed_changed.req_ref, Some(77));
+        assert_eq!(parsed_changed.req_session, Some(5));
+        assert_eq!(parsed_changed.session, Some(0));
+        assert_eq!(parsed_changed.mode, PositionMode::Hedge);
+
+        let rejected_raw = r#"{"type":"positionModeRejected","acctSeq":"11","seq":"21","index":0,"t":"1001","session":5,"replayed":false,"reqRef":"78","reqSession":5,"reason":"OpenPosition"}"#;
+        let rejected = serde_json::from_str::<ServerMessage>(rejected_raw).unwrap();
+        let parsed_rejected = rejected.as_position_mode_rejected().unwrap().unwrap();
+        assert_eq!(parsed_rejected.req_ref, Some(78));
+        assert_eq!(parsed_rejected.req_session, Some(5));
+        assert_eq!(
+            parsed_rejected.reason,
+            PositionModeRejectReason::OpenPosition
+        );
+
+        let snapshot_raw = r#"{"type":"accountSnapshot","account":42,"positionMode":"hedge"}"#;
+        let snapshot = serde_json::from_str::<ServerMessage>(snapshot_raw).unwrap();
+        let ServerMessage::AccountSnapshot(val) = snapshot else {
+            panic!("expected AccountSnapshot");
+        };
+        let mode: PositionMode = serde_json::from_value(val["positionMode"].clone()).unwrap();
+        assert_eq!(mode, PositionMode::Hedge);
+    }
+
     #[tokio::test]
     async fn ws_idle_client_answers_pings_in_background_and_accepts_order() {
         use std::time::Duration;
@@ -1563,6 +1766,7 @@ mod tests {
                 tif: Tif::Gtc,
                 post_only: false,
                 reduce_only: false,
+                position_side: None,
             })
             .await
             .unwrap();
@@ -1624,6 +1828,7 @@ mod tests {
                 tif: Tif::Gtc,
                 post_only: false,
                 reduce_only: false,
+                position_side: None,
             })
             .await
             .unwrap_err();
@@ -1723,6 +1928,7 @@ mod tests {
                 tif: Tif::Gtc,
                 post_only: false,
                 reduce_only: false,
+                position_side: None,
             })
             .await
             .unwrap_err();
@@ -1857,6 +2063,7 @@ mod tests {
                 tif: Tif::Gtc,
                 post_only: false,
                 reduce_only: false,
+                position_side: None,
             })
             .await
             .unwrap_err();
