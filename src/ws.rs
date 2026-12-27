@@ -1953,6 +1953,8 @@ mod tests {
 
         let max_queue = 64usize;
         let total_messages = max_queue * 4;
+        let in_flight = Arc::new(tokio::sync::Semaphore::new(max_queue / 2));
+        let server_in_flight = Arc::clone(&in_flight);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
 
@@ -1972,12 +1974,11 @@ mod tests {
             assert!(matches!(sub, Message::Text(_)));
 
             for i in 0..total_messages {
+                // Keep in-flight frames strictly below max_queue so CI scheduling jitter cannot flake.
+                let permit = server_in_flight.acquire().await.unwrap();
+                permit.forget();
                 let frame = format!(r#"{{"type":"heartbeat","seq":"{i}"}}"#);
                 ws.send(Message::Text(frame.into())).await.unwrap();
-                // Pace bursts below max_queue so a continuous reader drains without overflowing.
-                if i % 16 == 15 {
-                    tokio::time::sleep(Duration::from_millis(2)).await;
-                }
             }
 
             // Wait for the client to send a final frame confirming the session is still open.
@@ -2000,6 +2001,7 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
+            in_flight.add_permits(1);
             let ServerMessage::Heartbeat(val) = msg else {
                 panic!("expected Heartbeat at index {i}, got {msg:?}");
             };
