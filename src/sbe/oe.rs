@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 
-//! SBE Order Entry templates (`schemaId = 22617`, `version = 4`, templates
+//! SBE Order Entry templates (`schemaId = 22617`, `version = 5`, templates
 //! `100..=130`) and async [`SbeOeClient`] over FIXP + SOFH + TLS
 //! (`xynthex.quantstratum.com:9879`).
 
@@ -23,7 +23,7 @@ use crate::sbe::fixp::{
 };
 use crate::types::{
     CashQuanta, CodMode, Dec128, ExecInst, Lots, MassCancelScope, MassCancelSide, OrderLookupBy,
-    OrderType, Side, SignedLots, Ticks, Tif, TriggerOp, TriggerSource, connect_tls,
+    OrderType, PositionSide, Side, SignedLots, Ticks, Tif, TriggerOp, TriggerSource, connect_tls,
     read_frame_with_liveness,
 };
 
@@ -97,9 +97,11 @@ pub struct SbePlaceTrigger {
     /// Shared OCO group identifier across linked trigger legs (`0` if none).
     /// Manually cancelling one leg does not cancel the other leg.
     pub oco: u64,
+    /// Optional hedge-mode position leg (`0` none, `1` long, `2` short; v5 `@66`).
+    pub position_side: Option<PositionSide>,
 }
 
-/// All SBE Order Entry templates (`100..=130`, Schema `22617`, Version `4`).
+/// All SBE Order Entry templates (`100..=130`, Schema `22617`, Version `5`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum SbeOeMessage {
@@ -128,7 +130,8 @@ pub enum SbeOeMessage {
         price: Ticks,
         /// Time-in-force (`0` GTC, `1` IOC, `2` FOK).
         tif: u8,
-        /// Execution instruction bitflags (`0x01` post-only, `0x02` reduce-only; v4 `@39`).
+        /// Execution instruction bitflags (`0x01` post-only, `0x02` reduce-only,
+        /// `0x04` long leg, `0x08` short leg; v4/v5 `@39`).
         exec_inst: u8,
     },
     /// Template `102`: Cancel order request.
@@ -185,6 +188,8 @@ pub enum SbeOeMessage {
         /// Shared OCO group identifier across linked trigger legs (`0` if none).
         /// Manually cancelling one leg does not cancel the other leg.
         oco: u64,
+        /// Optional hedge-mode position leg (v5 `@66`).
+        position_side: Option<PositionSide>,
     },
     /// Template `106`: Cancel conditional trigger request.
     CancelTrigger {
@@ -227,6 +232,8 @@ pub enum SbeOeMessage {
         req_session: u32,
         /// Accepted limit price in ticks.
         limit: Ticks,
+        /// Optional hedge-mode position leg (v5 `@115`).
+        position_side: Option<PositionSide>,
     },
     /// Template `112`: Order rejected report.
     #[non_exhaustive]
@@ -241,6 +248,8 @@ pub enum SbeOeMessage {
         reason: u16,
         /// Optional book sub-code.
         sub_code: u16,
+        /// Optional hedge-mode position leg (v5 `@103`).
+        position_side: Option<PositionSide>,
         /// Optional rejection detail text.
         text: String,
     },
@@ -259,6 +268,8 @@ pub enum SbeOeMessage {
         qty: Lots,
         /// Signed fee in cash quanta.
         fee: CashQuanta,
+        /// Optional hedge-mode position leg (v5 `@136`).
+        position_side: Option<PositionSide>,
     },
     /// Template `114`: Terminal order completion report.
     #[non_exhaustive]
@@ -267,8 +278,14 @@ pub enum SbeOeMessage {
         hdr: OrderReportHeader,
         /// Terminal state code.
         terminal: u8,
-        /// Cancel reason code (`0..=10`).
+        /// Cancel reason code (`0..=12`).
         cancel_reason: u8,
+        /// Request reference for the originating cancel request (`0` in v4; v5 `@89`).
+        req_ref: u64,
+        /// Originating session ID (`0` in v4; v5 `@97`).
+        req_session: u32,
+        /// Optional hedge-mode position leg (v5 `@101`).
+        position_side: Option<PositionSide>,
     },
     /// Template `115`: Order replaced report.
     #[non_exhaustive]
@@ -283,6 +300,8 @@ pub enum SbeOeMessage {
         price: Ticks,
         /// New quantity in lots.
         qty: Lots,
+        /// Optional hedge-mode position leg (v5 `@123`).
+        position_side: Option<PositionSide>,
     },
     /// Template `116`: Replace rejected report.
     #[non_exhaustive]
@@ -297,6 +316,8 @@ pub enum SbeOeMessage {
         reason: u16,
         /// Optional book sub-code.
         sub_code: u16,
+        /// Optional hedge-mode position leg (v5 `@103`).
+        position_side: Option<PositionSide>,
     },
     /// Template `117`: Cancel rejected report.
     #[non_exhaustive]
@@ -309,6 +330,8 @@ pub enum SbeOeMessage {
         req_session: u32,
         /// Unified S1 reason code.
         reason: u16,
+        /// Optional hedge-mode position leg (v5 `@101`).
+        position_side: Option<PositionSide>,
     },
     /// Template `118`: Edge-level pre-core rejection.
     #[non_exhaustive]
@@ -367,6 +390,8 @@ pub enum SbeOeMessage {
         cash: CashQuanta,
         /// Whether closed at mark price.
         at_mark: bool,
+        /// Optional hedge-mode position leg (v5 `@71`).
+        position_side: Option<PositionSide>,
     },
     /// Template `123`: Liquidation status report.
     #[non_exhaustive]
@@ -419,6 +444,8 @@ pub enum SbeOeMessage {
         reduce_only: bool,
         /// Shared OCO group identifier across linked trigger legs (`0` if none).
         oco: u64,
+        /// Optional hedge-mode position leg (v5 `@119`).
+        position_side: Option<PositionSide>,
     },
     /// Template `126`: Conditional trigger rejected.
     #[non_exhaustive]
@@ -431,7 +458,7 @@ pub enum SbeOeMessage {
         req_session: u32,
         /// Client order ID.
         cl_ord_id: u64,
-        /// Trigger reject reason code.
+        /// Trigger reject reason code (`0..=8`; decode with [`crate::types::TriggerReject::from_sbe`]).
         reason: u8,
     },
     /// Template `127`: Conditional trigger fired.
@@ -580,10 +607,10 @@ pub fn encode_report_replay_request(from: u64) -> Vec<u8> {
     w.into_bytes()
 }
 
-/// Encodes `PlaceTrigger (105)` (block 66).
+/// Encodes `PlaceTrigger (105)` (v5, block 67).
 #[must_use]
 pub fn encode_place_trigger(params: SbePlaceTrigger) -> Vec<u8> {
-    let mut w = SbeWriter::with_header(app_header(66, 105));
+    let mut w = SbeWriter::with_header(app_header(67, 105));
     w.write_u64(params.cl_ord_id);
     w.write_u32(params.instrument);
     w.write_u8(params.side.to_sbe());
@@ -596,6 +623,7 @@ pub fn encode_place_trigger(params: SbePlaceTrigger) -> Vec<u8> {
     w.write_u8(params.tif.to_sbe());
     w.write_u8(u8::from(params.reduce_only));
     w.write_u64(params.oco);
+    w.write_u8(PositionSide::to_sbe_opt(params.position_side));
     w.into_bytes()
 }
 
@@ -721,6 +749,11 @@ pub fn decode_oe_message(payload: &[u8]) -> Result<SbeOeMessage> {
             let tif = r.read_u8()?;
             let reduce_only = r.read_u8()? != 0;
             let oco = r.read_u64()?;
+            let position_side = if hdr.version >= 5 && hdr.block_length >= 67 {
+                PositionSide::from_sbe(r.read_u8()?)
+            } else {
+                None
+            };
             Ok(SbeOeMessage::PlaceTrigger {
                 cl_ord_id,
                 instrument,
@@ -734,6 +767,7 @@ pub fn decode_oe_message(payload: &[u8]) -> Result<SbeOeMessage> {
                 tif,
                 reduce_only,
                 oco,
+                position_side,
             })
         }
         106 => {
@@ -771,11 +805,17 @@ pub fn decode_oe_message(payload: &[u8]) -> Result<SbeOeMessage> {
             let req_ref = r.read_u64()?;
             let req_session = r.read_u32()?;
             let limit = r.read_ticks128()?;
+            let position_side = if hdr.version >= 5 && hdr.block_length >= 116 {
+                PositionSide::from_sbe(r.read_u8()?)
+            } else {
+                None
+            };
             Ok(SbeOeMessage::OrderAccepted {
                 hdr: ord_hdr,
                 req_ref,
                 req_session,
                 limit,
+                position_side,
             })
         }
         112 => {
@@ -784,6 +824,11 @@ pub fn decode_oe_message(payload: &[u8]) -> Result<SbeOeMessage> {
             let req_session = r.read_u32()?;
             let reason = r.read_u16()?;
             let sub_code = r.read_u16()?;
+            let position_side = if hdr.version >= 5 && hdr.block_length >= 104 {
+                PositionSide::from_sbe(r.read_u8()?)
+            } else {
+                None
+            };
             r.seek(block_end)?;
             let text = r.read_var_string()?;
             Ok(SbeOeMessage::OrderRejected {
@@ -792,6 +837,7 @@ pub fn decode_oe_message(payload: &[u8]) -> Result<SbeOeMessage> {
                 req_session,
                 reason,
                 sub_code,
+                position_side,
                 text,
             })
         }
@@ -802,6 +848,11 @@ pub fn decode_oe_message(payload: &[u8]) -> Result<SbeOeMessage> {
             let price = r.read_ticks128()?;
             let qty = Lots(r.read_u64()?);
             let fee = r.read_quanta128()?;
+            let position_side = if hdr.version >= 5 && hdr.block_length >= 137 {
+                PositionSide::from_sbe(r.read_u8()?)
+            } else {
+                None
+            };
             Ok(SbeOeMessage::Fill {
                 hdr: ord_hdr,
                 trade_id,
@@ -809,16 +860,29 @@ pub fn decode_oe_message(payload: &[u8]) -> Result<SbeOeMessage> {
                 price,
                 qty,
                 fee,
+                position_side,
             })
         }
         114 => {
             let ord_hdr = read_order_header(&mut r)?;
             let terminal = r.read_u8()?;
             let cancel_reason = r.read_u8()?;
+            let (req_ref, req_session, position_side) =
+                if hdr.version >= 5 && hdr.block_length >= 102 {
+                    let rr = r.read_u64()?;
+                    let rs = r.read_u32()?;
+                    let ps = PositionSide::from_sbe(r.read_u8()?);
+                    (rr, rs, ps)
+                } else {
+                    (0, 0, None)
+                };
             Ok(SbeOeMessage::OrderDone {
                 hdr: ord_hdr,
                 terminal,
                 cancel_reason,
+                req_ref,
+                req_session,
+                position_side,
             })
         }
         115 => {
@@ -827,12 +891,18 @@ pub fn decode_oe_message(payload: &[u8]) -> Result<SbeOeMessage> {
             let req_session = r.read_u32()?;
             let price = r.read_ticks128()?;
             let qty = Lots(r.read_u64()?);
+            let position_side = if hdr.version >= 5 && hdr.block_length >= 124 {
+                PositionSide::from_sbe(r.read_u8()?)
+            } else {
+                None
+            };
             Ok(SbeOeMessage::OrderReplaced {
                 hdr: ord_hdr,
                 req_ref,
                 req_session,
                 price,
                 qty,
+                position_side,
             })
         }
         116 => {
@@ -841,12 +911,18 @@ pub fn decode_oe_message(payload: &[u8]) -> Result<SbeOeMessage> {
             let req_session = r.read_u32()?;
             let reason = r.read_u16()?;
             let sub_code = r.read_u16()?;
+            let position_side = if hdr.version >= 5 && hdr.block_length >= 104 {
+                PositionSide::from_sbe(r.read_u8()?)
+            } else {
+                None
+            };
             Ok(SbeOeMessage::ReplaceRejected {
                 hdr: ord_hdr,
                 req_ref,
                 req_session,
                 reason,
                 sub_code,
+                position_side,
             })
         }
         117 => {
@@ -854,11 +930,17 @@ pub fn decode_oe_message(payload: &[u8]) -> Result<SbeOeMessage> {
             let req_ref = r.read_u64()?;
             let req_session = r.read_u32()?;
             let reason = r.read_u16()?;
+            let position_side = if hdr.version >= 5 && hdr.block_length >= 102 {
+                PositionSide::from_sbe(r.read_u8()?)
+            } else {
+                None
+            };
             Ok(SbeOeMessage::CancelRejected {
                 hdr: ord_hdr,
                 req_ref,
                 req_session,
                 reason,
+                position_side,
             })
         }
         118 => {
@@ -905,6 +987,11 @@ pub fn decode_oe_message(payload: &[u8]) -> Result<SbeOeMessage> {
             let position = SignedLots(r.read_i64()?);
             let cash = r.read_quanta128()?;
             let at_mark = r.read_u8()? != 0;
+            let position_side = if hdr.version >= 5 && hdr.block_length >= 72 {
+                PositionSide::from_sbe(r.read_u8()?)
+            } else {
+                None
+            };
             Ok(SbeOeMessage::AdlClose {
                 rpt,
                 instrument,
@@ -913,6 +1000,7 @@ pub fn decode_oe_message(payload: &[u8]) -> Result<SbeOeMessage> {
                 position,
                 cash,
                 at_mark,
+                position_side,
             })
         }
         123 => {
@@ -946,6 +1034,11 @@ pub fn decode_oe_message(payload: &[u8]) -> Result<SbeOeMessage> {
             let tif = r.read_u8()?;
             let reduce_only = r.read_u8()? != 0;
             let oco = r.read_u64()?;
+            let position_side = if hdr.version >= 5 && hdr.block_length >= 120 {
+                PositionSide::from_sbe(r.read_u8()?)
+            } else {
+                None
+            };
             Ok(SbeOeMessage::TriggerAccepted {
                 rpt,
                 req_ref,
@@ -963,6 +1056,7 @@ pub fn decode_oe_message(payload: &[u8]) -> Result<SbeOeMessage> {
                 tif,
                 reduce_only,
                 oco,
+                position_side,
             })
         }
         126 => {
@@ -1627,11 +1721,12 @@ mod tests {
             ExecInst {
                 post_only: true,
                 reduce_only: true,
+                position_side: Some(PositionSide::Long),
             },
         );
         assert_eq!(no.len(), 8 + 40);
         let no_hdr = SbeHeader::read_from(&no).unwrap();
-        assert_eq!(no_hdr.version, 4);
+        assert_eq!(no_hdr.version, 5);
         assert_eq!(no_hdr.block_length, 40);
         assert_eq!(
             decode_oe_message(&no).unwrap(),
@@ -1643,7 +1738,7 @@ mod tests {
                 ord_type: 0,
                 price: Ticks(50_000),
                 tif: 0,
-                exec_inst: 0x03,
+                exec_inst: 0x07,
             }
         );
 
@@ -1691,8 +1786,9 @@ mod tests {
             tif: Tif::Gtc,
             reduce_only: true,
             oco: 2002,
+            position_side: Some(PositionSide::Short),
         });
-        assert_eq!(pt.len(), 8 + 66);
+        assert_eq!(pt.len(), 8 + 67);
         assert_eq!(
             decode_oe_message(&pt).unwrap(),
             SbeOeMessage::PlaceTrigger {
@@ -1708,6 +1804,7 @@ mod tests {
                 tif: 0,
                 reduce_only: true,
                 oco: 2002,
+                position_side: Some(PositionSide::Short),
             }
         );
 
@@ -1723,7 +1820,7 @@ mod tests {
         let mc_hdr = SbeHeader::read_from(&mc).unwrap();
         assert_eq!(mc_hdr.template_id, 107);
         assert_eq!(mc_hdr.block_length, 7);
-        assert_eq!(mc_hdr.version, 4);
+        assert_eq!(mc_hdr.version, 5);
         assert_eq!(
             decode_oe_message(&mc).unwrap(),
             SbeOeMessage::MassCancel {
@@ -1816,8 +1913,13 @@ mod tests {
             other => panic!("expected MassCancelReport, got {other:?}"),
         }
 
-        // Template 114: OrderDone with cancelReason == 10 (ReduceOnly)
-        let mut odw = SbeWriter::with_header(app_header(89, 114));
+        // Template 114: v4 OrderDone with cancelReason == 10 (ReduceOnly)
+        let mut odw = SbeWriter::with_header(SbeHeader {
+            block_length: 89,
+            template_id: 114,
+            schema_id: SCHEMA_ID_APP,
+            version: 4,
+        });
         odw.write_u64(16);
         odw.write_u64(31);
         odw.write_u32(0);
@@ -1870,8 +1972,13 @@ mod tests {
             }
         );
 
-        // Template 113: Fill (blockLength = 136)
-        let mut fw = SbeWriter::with_header(app_header(136, 113));
+        // Template 113: v4 Fill (blockLength = 136)
+        let mut fw = SbeWriter::with_header(SbeHeader {
+            block_length: 136,
+            template_id: 113,
+            schema_id: SCHEMA_ID_APP,
+            version: 4,
+        });
         // RPT_HDR (33B)
         fw.write_u64(10); // acctSeq@0
         fw.write_u64(20); // seq@8
@@ -1904,6 +2011,7 @@ mod tests {
                 price,
                 qty,
                 fee,
+                position_side,
             } => {
                 assert_eq!(hdr.rpt.acct_seq, 10);
                 assert_eq!(hdr.order_id, 500);
@@ -1913,9 +2021,251 @@ mod tests {
                 assert_eq!(price, Ticks(10_000));
                 assert_eq!(qty, Lots(10));
                 assert_eq!(fee, CashQuanta(-500));
+                assert_eq!(position_side, None);
             }
             other => panic!("expected Fill, got {other:?}"),
         }
+    }
+
+    fn write_test_rpt_hdr(w: &mut SbeWriter) {
+        w.write_u64(10); // acctSeq@0
+        w.write_u64(20); // seq@8
+        w.write_u32(1); // index@16
+        w.write_u64(999); // t@20
+        w.write_u32(5); // session@28
+        w.write_u8(0); // replayed@32
+    }
+
+    fn write_test_ord_hdr(w: &mut SbeWriter) {
+        write_test_rpt_hdr(w);
+        w.write_u64(500); // orderId@33
+        w.write_u64(1001); // clOrdId@41
+        w.write_u32(7); // instrument@49
+        w.write_u8(0); // side@53
+        w.write_u64(10); // cumQty@54
+        w.write_quanta128(CashQuanta(1_000_000)); // cumCash@62
+        w.write_u64(0); // leaves@78
+        w.write_u8(0); // status@86
+    }
+
+    #[test]
+    fn sbe_oe_v5_all_hedge_templates_and_v4_backward_compat() {
+        // 111 OrderAccepted (v5 block 116)
+        let mut w = SbeWriter::with_header(app_header(116, 111));
+        write_test_ord_hdr(&mut w);
+        w.write_u64(42);
+        w.write_u32(5);
+        w.write_ticks128(Ticks(10_000));
+        w.write_u8(1); // Long
+        let bytes = w.into_bytes();
+        assert_eq!(bytes.len(), 8 + 116);
+        assert!(matches!(
+            decode_oe_message(&bytes).unwrap(),
+            SbeOeMessage::OrderAccepted {
+                position_side: Some(PositionSide::Long),
+                ..
+            }
+        ));
+
+        // 112 OrderRejected v4 (block 103) + text
+        let mut w4 = SbeWriter::with_header(SbeHeader {
+            block_length: 103,
+            template_id: 112,
+            schema_id: SCHEMA_ID_APP,
+            version: 4,
+        });
+        write_test_ord_hdr(&mut w4);
+        w4.write_u64(43);
+        w4.write_u32(5);
+        w4.write_u16(12);
+        w4.write_u16(13);
+        w4.write_var_bytes(b"v4-text").unwrap();
+        assert!(matches!(
+            decode_oe_message(&w4.into_bytes()).unwrap(),
+            SbeOeMessage::OrderRejected {
+                position_side: None,
+                ref text,
+                ..
+            } if text == "v4-text"
+        ));
+
+        // 112 OrderRejected v5 (block 104) + positionSide + text
+        let mut w5 = SbeWriter::with_header(app_header(104, 112));
+        write_test_ord_hdr(&mut w5);
+        w5.write_u64(44);
+        w5.write_u32(5);
+        w5.write_u16(35); // PositionSide
+        w5.write_u16(0);
+        w5.write_u8(2); // Short
+        w5.write_var_bytes(b"v5-text").unwrap();
+        assert!(matches!(
+            decode_oe_message(&w5.into_bytes()).unwrap(),
+            SbeOeMessage::OrderRejected {
+                reason: 35,
+                position_side: Some(PositionSide::Short),
+                ref text,
+                ..
+            } if text == "v5-text"
+        ));
+
+        // 113 Fill (v5 block 137)
+        let mut w = SbeWriter::with_header(app_header(137, 113));
+        write_test_ord_hdr(&mut w);
+        w.write_u64(777);
+        w.write_u8(1);
+        w.write_ticks128(Ticks(10_000));
+        w.write_u64(5);
+        w.write_quanta128(CashQuanta(-100));
+        w.write_u8(1); // Long
+        let bytes = w.into_bytes();
+        assert_eq!(bytes.len(), 8 + 137);
+        assert!(matches!(
+            decode_oe_message(&bytes).unwrap(),
+            SbeOeMessage::Fill {
+                position_side: Some(PositionSide::Long),
+                ..
+            }
+        ));
+
+        // 114 OrderDone (v5 block 102: reqRef@89, reqSession@97, positionSide@101)
+        let mut w = SbeWriter::with_header(app_header(102, 114));
+        write_test_ord_hdr(&mut w);
+        w.write_u8(1); // terminal
+        w.write_u8(0); // cancelReason
+        w.write_u64(999); // reqRef@89
+        w.write_u32(7); // reqSession@97
+        w.write_u8(2); // Short@101
+        let bytes = w.into_bytes();
+        assert_eq!(bytes.len(), 8 + 102);
+        assert!(matches!(
+            decode_oe_message(&bytes).unwrap(),
+            SbeOeMessage::OrderDone {
+                req_ref: 999,
+                req_session: 7,
+                position_side: Some(PositionSide::Short),
+                ..
+            }
+        ));
+
+        // 115 OrderReplaced (v5 block 124)
+        let mut w = SbeWriter::with_header(app_header(124, 115));
+        write_test_ord_hdr(&mut w);
+        w.write_u64(50);
+        w.write_u32(5);
+        w.write_ticks128(Ticks(10_100));
+        w.write_u64(8);
+        w.write_u8(1);
+        let bytes = w.into_bytes();
+        assert_eq!(bytes.len(), 8 + 124);
+        assert!(matches!(
+            decode_oe_message(&bytes).unwrap(),
+            SbeOeMessage::OrderReplaced {
+                position_side: Some(PositionSide::Long),
+                ..
+            }
+        ));
+
+        // 116 ReplaceRejected (v5 block 104)
+        let mut w = SbeWriter::with_header(app_header(104, 116));
+        write_test_ord_hdr(&mut w);
+        w.write_u64(51);
+        w.write_u32(5);
+        w.write_u16(35);
+        w.write_u16(0);
+        w.write_u8(2);
+        let bytes = w.into_bytes();
+        assert_eq!(bytes.len(), 8 + 104);
+        assert!(matches!(
+            decode_oe_message(&bytes).unwrap(),
+            SbeOeMessage::ReplaceRejected {
+                position_side: Some(PositionSide::Short),
+                ..
+            }
+        ));
+
+        // 117 CancelRejected (v5 block 102)
+        let mut w = SbeWriter::with_header(app_header(102, 117));
+        write_test_ord_hdr(&mut w);
+        w.write_u64(52);
+        w.write_u32(5);
+        w.write_u16(15);
+        w.write_u8(1);
+        let bytes = w.into_bytes();
+        assert_eq!(bytes.len(), 8 + 102);
+        assert!(matches!(
+            decode_oe_message(&bytes).unwrap(),
+            SbeOeMessage::CancelRejected {
+                position_side: Some(PositionSide::Long),
+                ..
+            }
+        ));
+
+        // 122 AdlClose (v5 block 72)
+        let mut w = SbeWriter::with_header(app_header(72, 122));
+        write_test_rpt_hdr(&mut w);
+        w.write_u32(7);
+        w.write_u8(1);
+        w.write_u64(3);
+        w.write_i64(-2);
+        w.write_quanta128(CashQuanta(10_000));
+        w.write_u8(1);
+        w.write_u8(2);
+        let bytes = w.into_bytes();
+        assert_eq!(bytes.len(), 8 + 72);
+        assert!(matches!(
+            decode_oe_message(&bytes).unwrap(),
+            SbeOeMessage::AdlClose {
+                position_side: Some(PositionSide::Short),
+                ..
+            }
+        ));
+
+        // 125 TriggerAccepted (v5 block 120)
+        let mut w = SbeWriter::with_header(app_header(120, 125));
+        write_test_rpt_hdr(&mut w);
+        w.write_u64(60);
+        w.write_u32(5);
+        w.write_u64(800);
+        w.write_u64(2001);
+        w.write_u32(7);
+        w.write_u8(1);
+        w.write_u64(5);
+        w.write_u8(1);
+        w.write_u8(1);
+        w.write_ticks128(Ticks(9_000));
+        w.write_u8(1);
+        w.write_ticks128(Ticks(0));
+        w.write_u8(0);
+        w.write_u8(1);
+        w.write_u64(0);
+        w.write_u8(1);
+        let bytes = w.into_bytes();
+        assert_eq!(bytes.len(), 8 + 120);
+        assert!(matches!(
+            decode_oe_message(&bytes).unwrap(),
+            SbeOeMessage::TriggerAccepted {
+                position_side: Some(PositionSide::Long),
+                ..
+            }
+        ));
+
+        // 126 TriggerRejected with reason = 8 (PositionSide)
+        let mut w = SbeWriter::with_header(app_header(54, 126));
+        write_test_rpt_hdr(&mut w);
+        w.write_u64(61);
+        w.write_u32(5);
+        w.write_u64(2002);
+        w.write_u8(8);
+        let bytes = w.into_bytes();
+        assert_eq!(bytes.len(), 8 + 54);
+        assert!(matches!(
+            decode_oe_message(&bytes).unwrap(),
+            SbeOeMessage::TriggerRejected { reason: 8, .. }
+        ));
+        assert_eq!(
+            crate::types::TriggerReject::from_sbe(8),
+            Some(crate::types::TriggerReject::PositionSide)
+        );
     }
 
     fn encode_test_session_info() -> Vec<u8> {

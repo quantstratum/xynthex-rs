@@ -254,8 +254,9 @@ impl fmt::Display for Dec128 {
     }
 }
 
-/// Unified Xynthex S1 reason codes (`0..=34`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+/// Unified Xynthex S1 reason codes (`0..=35`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "PascalCase")]
 #[repr(u16)]
 #[non_exhaustive]
 pub enum ReasonCode {
@@ -329,6 +330,8 @@ pub enum ReasonCode {
     ReduceOnlyWouldIncrease = 33,
     /// `34`: Unknown position identifier.
     UnknownPosition = 34,
+    /// `35`: Missing or invalid `positionSide` for the account's position mode or instrument.
+    PositionSide = 35,
 }
 
 impl ReasonCode {
@@ -371,6 +374,7 @@ impl ReasonCode {
             32 => Some(Self::PostOnlyWouldCross),
             33 => Some(Self::ReduceOnlyWouldIncrease),
             34 => Some(Self::UnknownPosition),
+            35 => Some(Self::PositionSide),
             _ => None,
         }
     }
@@ -428,6 +432,7 @@ impl ReasonCode {
             Self::PostOnlyWouldCross => "PostOnlyWouldCross",
             Self::ReduceOnlyWouldIncrease => "ReduceOnlyWouldIncrease",
             Self::UnknownPosition => "UnknownPosition",
+            Self::PositionSide => "PositionSide",
         }
     }
 }
@@ -548,16 +553,330 @@ impl fmt::Display for CancelReason {
     }
 }
 
-/// Execution instruction flags for new orders (`postOnly` and `reduceOnly`).
+/// Account position mode (`oneWay` or `hedge`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PositionMode {
+    /// One net signed position per instrument (default).
+    #[default]
+    OneWay,
+    /// Separate long and short legs per derivative instrument.
+    Hedge,
+}
+
+impl PositionMode {
+    /// Returns the REST and WebSocket camelCase wire string (`"oneWay"` or `"hedge"`).
+    #[must_use]
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::OneWay => "oneWay",
+            Self::Hedge => "hedge",
+        }
+    }
+}
+
+impl fmt::Display for PositionMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Position leg in hedge mode (`long` or `short`).
 ///
-/// Maps to SBE `NewOrder (101)` `execInst: u8` (`0x01` post-only, `0x02` reduce-only)
-/// and FIX 4.4 `ExecInst (18)` (`"6"`, `"E"`, or `"6 E"`).
+/// SBE wire encoding uses `0` for no leg (`None`), `1` for [`PositionSide::Long`],
+/// and `2` for [`PositionSide::Short`].
+/// FIX 4.4 encodes the leg via `PositionEffect (77)` combined with `Side (54)`:
+/// `Buy + Long => 'O'`, `Buy + Short => 'C'`, `Sell + Long => 'C'`, `Sell + Short => 'O'`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[repr(u8)]
+pub enum PositionSide {
+    /// Long leg (`1` in SBE, `"long"` in JSON).
+    Long = 1,
+    /// Short leg (`2` in SBE, `"short"` in JSON).
+    Short = 2,
+}
+
+impl PositionSide {
+    /// Returns the REST and WebSocket camelCase wire string (`"long"` or `"short"`).
+    #[must_use]
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Long => "long",
+            Self::Short => "short",
+        }
+    }
+
+    /// Decodes an optional [`PositionSide`] from its SBE `u8` wire code
+    /// (`0 => None`, `1 => Some(Long)`, `2 => Some(Short)`).
+    #[must_use]
+    #[inline]
+    pub const fn from_sbe(v: u8) -> Option<Self> {
+        match v {
+            1 => Some(Self::Long),
+            2 => Some(Self::Short),
+            _ => None,
+        }
+    }
+
+    /// Encodes this [`PositionSide`] to its SBE `u8` wire code (`1` or `2`).
+    #[must_use]
+    #[inline]
+    pub const fn to_sbe(self) -> u8 {
+        self as u8
+    }
+
+    /// Encodes an optional [`PositionSide`] to its SBE `u8` wire code
+    /// (`None => 0`, `Some(Long) => 1`, `Some(Short) => 2`).
+    #[must_use]
+    #[inline]
+    pub const fn to_sbe_opt(side: Option<Self>) -> u8 {
+        match side {
+            None => 0,
+            Some(Self::Long) => 1,
+            Some(Self::Short) => 2,
+        }
+    }
+
+    /// Returns the FIX 4.4 `PositionEffect (77)` character (`'O'` or `'C'`)
+    /// for an order with `side` targeting this leg.
+    #[must_use]
+    #[inline]
+    pub const fn to_fix_position_effect(self, side: Side) -> char {
+        match (side, self) {
+            (Side::Buy, Self::Long) | (Side::Sell, Self::Short) => 'O',
+            (Side::Buy, Self::Short) | (Side::Sell, Self::Long) => 'C',
+        }
+    }
+
+    /// Returns the FIX 4.4 `PositionEffect (77)` string (`"O"` or `"C"`)
+    /// for an order with `side` targeting this leg.
+    #[must_use]
+    #[inline]
+    pub const fn to_fix_position_effect_str(self, side: Side) -> &'static str {
+        match (side, self) {
+            (Side::Buy, Self::Long) | (Side::Sell, Self::Short) => "O",
+            (Side::Buy, Self::Short) | (Side::Sell, Self::Long) => "C",
+        }
+    }
+
+    /// Derives the [`PositionSide`] from FIX 4.4 `Side (54)` and `PositionEffect (77)`.
+    ///
+    /// Returns `None` for any `position_effect` value other than `"O"` or `"C"`.
+    #[must_use]
+    #[inline]
+    pub fn from_fix_side_and_effect(side: Side, position_effect: &str) -> Option<Self> {
+        match (side, position_effect) {
+            (Side::Buy, "O") | (Side::Sell, "C") => Some(Self::Long),
+            (Side::Buy, "C") | (Side::Sell, "O") => Some(Self::Short),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for PositionSide {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Reason a position-mode change request was rejected by the venue.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum PositionModeRejectReason {
+    /// Account holds at least one open derivative position.
+    OpenPosition,
+    /// Account has at least one live order on a derivative.
+    LiveOrder,
+    /// Account has at least one open conditional trigger on a derivative.
+    OpenTrigger,
+    /// Account identifier is unknown to the current run.
+    UnknownAccount,
+    /// Forward-compatible fallback for any unrecognized rejection reason.
+    Other(String),
+}
+
+impl PositionModeRejectReason {
+    /// Parses a server rejection reason string into a [`PositionModeRejectReason`].
+    #[must_use]
+    pub fn parse(reason: &str) -> Self {
+        let head = reason.split([':', ' ']).next().unwrap_or(reason);
+        match head {
+            "OpenPosition" => Self::OpenPosition,
+            "LiveOrder" => Self::LiveOrder,
+            "OpenTrigger" => Self::OpenTrigger,
+            "UnknownAccount" => Self::UnknownAccount,
+            _ => Self::Other(reason.to_owned()),
+        }
+    }
+
+    /// Extracts a [`PositionModeRejectReason`] from a REST `409 Conflict` [`Error::Api`].
+    ///
+    /// Returns `None` if `err` is not a `409` API error with a recognized position-mode
+    /// conflict reason (`OpenPosition`, `LiveOrder`, `OpenTrigger`, or `UnknownAccount`).
+    #[must_use]
+    pub fn from_api_error(err: &Error) -> Option<Self> {
+        match err {
+            Error::Api {
+                status: 409,
+                reason,
+                ..
+            } => match Self::parse(reason) {
+                Self::Other(_) => None,
+                known => Some(known),
+            },
+            _ => None,
+        }
+    }
+
+    /// Returns the canonical wire string for this rejection reason.
+    #[must_use]
+    #[inline]
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::OpenPosition => "OpenPosition",
+            Self::LiveOrder => "LiveOrder",
+            Self::OpenTrigger => "OpenTrigger",
+            Self::UnknownAccount => "UnknownAccount",
+            Self::Other(s) => s.as_str(),
+        }
+    }
+}
+
+impl fmt::Display for PositionModeRejectReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl Serialize for PositionModeRejectReason {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for PositionModeRejectReason {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        let s = String::deserialize(deserializer)?;
+        Ok(Self::parse(&s))
+    }
+}
+
+/// Conditional trigger rejection reason (`0..=8` in SBE `TriggerRejected (126)`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[repr(u8)]
+#[non_exhaustive]
+pub enum TriggerReject {
+    /// `0`: Account is not listed in the current run.
+    #[serde(alias = "UnknownAccount")]
+    UnknownAccount = 0,
+    /// `1`: Instrument is not listed in the current run.
+    #[serde(alias = "UnknownInstrument")]
+    UnknownInstrument = 1,
+    /// `2`: Invalid trigger parameters (zero qty/level/price or expired instrument).
+    #[serde(alias = "Invalid")]
+    Invalid = 2,
+    /// `3`: Duplicate `clOrdId` within the owner session.
+    #[serde(alias = "DuplicateClOrdId")]
+    DuplicateClOrdId = 3,
+    /// `4`: No open trigger matches `clOrdId`.
+    #[serde(alias = "UnknownTrigger")]
+    UnknownTrigger = 4,
+    /// `5`: Requesting session does not own the trigger.
+    #[serde(alias = "NotOwner")]
+    NotOwner = 5,
+    /// `6`: Session-level check refused the trigger request.
+    #[serde(alias = "Session")]
+    Session = 6,
+    /// `7`: Trigger quantity is outside the instrument's `[min_qty, max_qty]` bounds.
+    #[serde(alias = "QuantityOutOfRange")]
+    QuantityOutOfRange = 7,
+    /// `8`: Missing or invalid `positionSide` for the account's position mode or instrument.
+    #[serde(alias = "PositionSide")]
+    PositionSide = 8,
+}
+
+impl TriggerReject {
+    /// Decodes a [`TriggerReject`] from its SBE `TriggerRejected (126)` `u8` wire code.
+    #[must_use]
+    pub const fn from_sbe(v: u8) -> Option<Self> {
+        match v {
+            0 => Some(Self::UnknownAccount),
+            1 => Some(Self::UnknownInstrument),
+            2 => Some(Self::Invalid),
+            3 => Some(Self::DuplicateClOrdId),
+            4 => Some(Self::UnknownTrigger),
+            5 => Some(Self::NotOwner),
+            6 => Some(Self::Session),
+            7 => Some(Self::QuantityOutOfRange),
+            8 => Some(Self::PositionSide),
+            _ => None,
+        }
+    }
+
+    /// Encodes this [`TriggerReject`] to its SBE `u8` wire code.
+    #[must_use]
+    #[inline]
+    pub const fn to_sbe(self) -> u8 {
+        self as u8
+    }
+
+    /// Returns the WebSocket camelCase wire string.
+    #[must_use]
+    pub const fn as_ws_str(self) -> &'static str {
+        match self {
+            Self::UnknownAccount => "unknownAccount",
+            Self::UnknownInstrument => "unknownInstrument",
+            Self::Invalid => "invalid",
+            Self::DuplicateClOrdId => "duplicateClOrdId",
+            Self::UnknownTrigger => "unknownTrigger",
+            Self::NotOwner => "notOwner",
+            Self::Session => "session",
+            Self::QuantityOutOfRange => "quantityOutOfRange",
+            Self::PositionSide => "positionSide",
+        }
+    }
+
+    /// Returns the REST and FIX 4.4 `Text (58)` PascalCase wire string.
+    #[must_use]
+    pub const fn as_fix_str(self) -> &'static str {
+        match self {
+            Self::UnknownAccount => "UnknownAccount",
+            Self::UnknownInstrument => "UnknownInstrument",
+            Self::Invalid => "Invalid",
+            Self::DuplicateClOrdId => "DuplicateClOrdId",
+            Self::UnknownTrigger => "UnknownTrigger",
+            Self::NotOwner => "NotOwner",
+            Self::Session => "Session",
+            Self::QuantityOutOfRange => "QuantityOutOfRange",
+            Self::PositionSide => "PositionSide",
+        }
+    }
+}
+
+impl fmt::Display for TriggerReject {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_fix_str())
+    }
+}
+
+/// Execution instruction flags for new orders (`postOnly`, `reduceOnly`, and
+/// optional hedge-mode `position_side`).
+///
+/// Maps to SBE `NewOrder (101)` `execInst: u8` (`0x01` post-only, `0x02` reduce-only,
+/// `0x04` long leg, `0x08` short leg; never both leg bits) and FIX 4.4 `ExecInst (18)`
+/// (`"6"`, `"E"`, or `"6 E"`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct ExecInst {
     /// Post-only constraint: reject with `PostOnlyWouldCross` if the order would trade immediately.
     pub post_only: bool,
     /// Reduce-only constraint: reject with `ReduceOnlyWouldIncrease` if the order would increase position.
     pub reduce_only: bool,
+    /// Optional hedge-mode position leg (`0x04` long, `0x08` short in SBE `NewOrder.execInst`).
+    pub position_side: Option<PositionSide>,
 }
 
 impl ExecInst {
@@ -565,33 +884,87 @@ impl ExecInst {
     pub const BIT_POST_ONLY: u8 = 0x01;
     /// SBE bit flag for reduce-only (`0x02`).
     pub const BIT_REDUCE_ONLY: u8 = 0x02;
-    /// Empty execution instructions (neither flag set).
+    /// SBE bit flag for hedge-mode long leg (`0x04`, `1 << 2`).
+    pub const BIT_LONG_LEG: u8 = 0x04;
+    /// SBE bit flag for hedge-mode short leg (`0x08`, `1 << 3`).
+    pub const BIT_SHORT_LEG: u8 = 0x08;
+    /// Empty execution instructions (no flags or leg set).
     pub const NONE: Self = Self {
         post_only: false,
         reduce_only: false,
+        position_side: None,
     };
     /// Post-only execution instruction.
     pub const POST_ONLY: Self = Self {
         post_only: true,
         reduce_only: false,
+        position_side: None,
     };
     /// Reduce-only execution instruction.
     pub const REDUCE_ONLY: Self = Self {
         post_only: false,
         reduce_only: true,
+        position_side: None,
+    };
+    /// Hedge-mode long leg execution instruction (`BIT_LONG_LEG = 0x04`).
+    pub const LONG_LEG: Self = Self {
+        post_only: false,
+        reduce_only: false,
+        position_side: Some(PositionSide::Long),
+    };
+    /// Hedge-mode short leg execution instruction (`BIT_SHORT_LEG = 0x08`).
+    pub const SHORT_LEG: Self = Self {
+        post_only: false,
+        reduce_only: false,
+        position_side: Some(PositionSide::Short),
     };
 
+    /// Returns a copy with `post_only` enabled.
+    #[must_use]
+    #[inline]
+    pub const fn with_post_only(mut self) -> Self {
+        self.post_only = true;
+        self
+    }
+
+    /// Returns a copy with `reduce_only` enabled.
+    #[must_use]
+    #[inline]
+    pub const fn with_reduce_only(mut self) -> Self {
+        self.reduce_only = true;
+        self
+    }
+
+    /// Returns a copy targeting the given hedge-mode `position_side`.
+    #[must_use]
+    #[inline]
+    pub const fn with_position_side(mut self, side: PositionSide) -> Self {
+        self.position_side = Some(side);
+        self
+    }
+
     /// Decodes [`ExecInst`] from the SBE `execInst` bitfield.
+    ///
+    /// If both `BIT_LONG_LEG` and `BIT_SHORT_LEG` are set, `position_side` is `None`.
     #[must_use]
     #[inline]
     pub const fn from_sbe(bits: u8) -> Self {
+        let position_side = match (
+            (bits & Self::BIT_LONG_LEG) != 0,
+            (bits & Self::BIT_SHORT_LEG) != 0,
+        ) {
+            (true, false) => Some(PositionSide::Long),
+            (false, true) => Some(PositionSide::Short),
+            _ => None,
+        };
         Self {
             post_only: (bits & Self::BIT_POST_ONLY) != 0,
             reduce_only: (bits & Self::BIT_REDUCE_ONLY) != 0,
+            position_side,
         }
     }
 
-    /// Encodes [`ExecInst`] to the SBE `execInst` bitfield (`0x01` | `0x02`).
+    /// Encodes [`ExecInst`] to the SBE `execInst` bitfield (`0x01` | `0x02` | `0x04` | `0x08`).
     #[must_use]
     #[inline]
     pub const fn to_sbe(self) -> u8 {
@@ -601,6 +974,11 @@ impl ExecInst {
         }
         if self.reduce_only {
             bits |= Self::BIT_REDUCE_ONLY;
+        }
+        match self.position_side {
+            Some(PositionSide::Long) => bits |= Self::BIT_LONG_LEG,
+            Some(PositionSide::Short) => bits |= Self::BIT_SHORT_LEG,
+            None => {}
         }
         bits
     }
@@ -617,11 +995,11 @@ impl ExecInst {
         }
     }
 
-    /// Returns `true` when neither flag is set.
+    /// Returns `true` when no flag or position leg is set.
     #[must_use]
     #[inline]
     pub const fn is_empty(self) -> bool {
-        !self.post_only && !self.reduce_only
+        !self.post_only && !self.reduce_only && self.position_side.is_none()
     }
 }
 
@@ -1410,8 +1788,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn reason_codes_cover_zero_through_thirty_four() {
-        for code in 0..=34u16 {
+    fn reason_codes_cover_zero_through_thirty_five() {
+        for code in 0..=35u16 {
             let reason = ReasonCode::from_code(code).expect("valid S1 code");
             assert_eq!(ReasonCode::from_u16(code), Some(reason));
             assert_eq!(reason.as_u16(), code);
@@ -1435,7 +1813,17 @@ mod tests {
         );
         assert_eq!(ReasonCode::from_u16(34), Some(ReasonCode::UnknownPosition));
         assert_eq!(ReasonCode::UnknownPosition.as_str(), "UnknownPosition");
-        assert_eq!(ReasonCode::from_code(35), None);
+        assert_eq!(ReasonCode::from_u16(35), Some(ReasonCode::PositionSide));
+        assert_eq!(ReasonCode::PositionSide.as_str(), "PositionSide");
+        assert_eq!(
+            serde_json::to_string(&ReasonCode::PositionSide).unwrap(),
+            "\"PositionSide\""
+        );
+        assert_eq!(
+            serde_json::from_str::<ReasonCode>("\"PositionSide\"").unwrap(),
+            ReasonCode::PositionSide
+        );
+        assert_eq!(ReasonCode::from_code(36), None);
         assert_eq!(ReasonCode::from_code(u16::MAX), None);
     }
 
@@ -1497,11 +1885,136 @@ mod tests {
         let both = ExecInst {
             post_only: true,
             reduce_only: true,
+            position_side: None,
         };
         assert_eq!(both.to_sbe(), 0x03);
         assert_eq!(both.to_fix(), Some("6 E"));
         assert_eq!(ExecInst::from_sbe(0x03), both);
 
+        assert_eq!(ExecInst::LONG_LEG.to_sbe(), 0x04);
+        assert_eq!(ExecInst::SHORT_LEG.to_sbe(), 0x08);
+        assert_eq!(ExecInst::from_sbe(0x04), ExecInst::LONG_LEG);
+        assert_eq!(ExecInst::from_sbe(0x08), ExecInst::SHORT_LEG);
+        assert_eq!(
+            ExecInst::POST_ONLY
+                .with_position_side(PositionSide::Long)
+                .to_sbe(),
+            0x05
+        );
+        assert_eq!(
+            ExecInst::REDUCE_ONLY
+                .with_position_side(PositionSide::Short)
+                .to_sbe(),
+            0x0A
+        );
+        // Both leg bits set simultaneously are invalid and decode to no leg.
+        assert_eq!(ExecInst::from_sbe(0x0C).position_side, None);
+    }
+
+    #[test]
+    fn hedge_mode_types_round_trip_serde_sbe_and_fix() {
+        // PositionMode
+        assert_eq!(PositionMode::default(), PositionMode::OneWay);
+        assert_eq!(
+            serde_json::to_string(&PositionMode::OneWay).unwrap(),
+            "\"oneWay\""
+        );
+        assert_eq!(
+            serde_json::to_string(&PositionMode::Hedge).unwrap(),
+            "\"hedge\""
+        );
+        assert_eq!(
+            serde_json::from_str::<PositionMode>("\"hedge\"").unwrap(),
+            PositionMode::Hedge
+        );
+
+        // PositionSide: JSON, SBE, and FIX 77
+        assert_eq!(
+            serde_json::to_string(&PositionSide::Long).unwrap(),
+            "\"long\""
+        );
+        assert_eq!(
+            serde_json::to_string(&PositionSide::Short).unwrap(),
+            "\"short\""
+        );
+        assert_eq!(PositionSide::to_sbe_opt(None), 0);
+        assert_eq!(PositionSide::to_sbe_opt(Some(PositionSide::Long)), 1);
+        assert_eq!(PositionSide::to_sbe_opt(Some(PositionSide::Short)), 2);
+        assert_eq!(PositionSide::from_sbe(0), None);
+        assert_eq!(PositionSide::from_sbe(1), Some(PositionSide::Long));
+        assert_eq!(PositionSide::from_sbe(2), Some(PositionSide::Short));
+        assert_eq!(PositionSide::from_sbe(3), None);
+
+        assert_eq!(PositionSide::Long.to_fix_position_effect(Side::Buy), 'O');
+        assert_eq!(PositionSide::Short.to_fix_position_effect(Side::Buy), 'C');
+        assert_eq!(PositionSide::Long.to_fix_position_effect(Side::Sell), 'C');
+        assert_eq!(PositionSide::Short.to_fix_position_effect(Side::Sell), 'O');
+        assert_eq!(
+            PositionSide::from_fix_side_and_effect(Side::Buy, "O"),
+            Some(PositionSide::Long)
+        );
+        assert_eq!(
+            PositionSide::from_fix_side_and_effect(Side::Buy, "C"),
+            Some(PositionSide::Short)
+        );
+        assert_eq!(
+            PositionSide::from_fix_side_and_effect(Side::Sell, "C"),
+            Some(PositionSide::Long)
+        );
+        assert_eq!(
+            PositionSide::from_fix_side_and_effect(Side::Sell, "O"),
+            Some(PositionSide::Short)
+        );
+        assert_eq!(PositionSide::from_fix_side_and_effect(Side::Buy, "R"), None);
+
+        // PositionModeRejectReason
+        assert_eq!(
+            PositionModeRejectReason::parse("OpenPosition"),
+            PositionModeRejectReason::OpenPosition
+        );
+        assert_eq!(
+            PositionModeRejectReason::parse("LiveOrder"),
+            PositionModeRejectReason::LiveOrder
+        );
+        assert_eq!(
+            PositionModeRejectReason::parse("OpenTrigger"),
+            PositionModeRejectReason::OpenTrigger
+        );
+        assert_eq!(
+            PositionModeRejectReason::parse("UnknownAccount"),
+            PositionModeRejectReason::UnknownAccount
+        );
+        assert_eq!(
+            PositionModeRejectReason::parse("FutureReason"),
+            PositionModeRejectReason::Other("FutureReason".to_owned())
+        );
+
+        // TriggerReject 0..=8
+        for code in 0..=8u8 {
+            let rej = TriggerReject::from_sbe(code).expect("valid TriggerReject code");
+            assert_eq!(rej.to_sbe(), code);
+            assert!(!rej.as_ws_str().is_empty());
+            assert!(!rej.as_fix_str().is_empty());
+        }
+        assert_eq!(
+            TriggerReject::from_sbe(8),
+            Some(TriggerReject::PositionSide)
+        );
+        assert_eq!(TriggerReject::PositionSide.as_ws_str(), "positionSide");
+        assert_eq!(TriggerReject::PositionSide.as_fix_str(), "PositionSide");
+        assert_eq!(
+            serde_json::from_str::<TriggerReject>("\"positionSide\"").unwrap(),
+            TriggerReject::PositionSide
+        );
+        assert_eq!(
+            serde_json::from_str::<TriggerReject>("\"PositionSide\"").unwrap(),
+            TriggerReject::PositionSide
+        );
+        assert_eq!(TriggerReject::from_sbe(9), None);
+    }
+
+    #[test]
+    fn mass_cancel_enums_round_trip() {
         assert_eq!(MassCancelScope::from_sbe(0), Some(MassCancelScope::All));
         assert_eq!(MassCancelScope::All.to_fix(), "7");
         assert_eq!(

@@ -11,8 +11,8 @@ use serde_json::Value;
 
 use crate::error::{Error, Result};
 use crate::types::{
-    CashQuanta, InstrumentKind, InstrumentStatus, Lots, OrderType, PutCall, Side, SignedLots,
-    Ticks, Tif, TriggerOp, TriggerSource, str_num,
+    CashQuanta, InstrumentKind, InstrumentStatus, Lots, OrderType, PositionMode, PositionSide,
+    PutCall, Side, SignedLots, Ticks, Tif, TriggerOp, TriggerSource, str_num,
 };
 
 /// Public gateway discovery response from `GET /auth/config`.
@@ -724,6 +724,9 @@ pub struct OpenOrder {
     pub instrument: u32,
     /// Order side (`buy` or `sell`).
     pub side: Side,
+    /// Optional position leg in hedge mode (`long` or `short`; omitted in one-way mode or spot).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position_side: Option<PositionSide>,
     /// Limit price in ticks.
     pub price: Ticks,
     /// Open remaining quantity in lots.
@@ -798,6 +801,9 @@ pub struct OrderAnswer {
     /// Remaining open quantity in lots.
     #[serde(default)]
     pub leaves: Option<Lots>,
+    /// Optional position leg in hedge mode (`long` or `short`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position_side: Option<PositionSide>,
     /// Execution reports generated for this request, in order.
     #[serde(default)]
     pub reports: Vec<Value>,
@@ -858,6 +864,9 @@ pub struct NewOrderBody {
     /// Reduce-only constraint (omitted when false).
     #[serde(default, skip_serializing_if = "is_false")]
     pub reduce_only: bool,
+    /// Optional position leg in hedge mode (`long` or `short`; omitted when `None`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position_side: Option<PositionSide>,
 }
 
 /// Request body for `PUT /api/v1/orders/{orderId}` and `PUT /api/v1/client-orders/{clOrdId}`.
@@ -910,6 +919,9 @@ pub struct PlaceTriggerBody {
         with = "str_num::opt_u64_serde"
     )]
     pub oco: Option<u64>,
+    /// Optional position leg in hedge mode (`long` or `short`; omitted when `None`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position_side: Option<PositionSide>,
 }
 
 /// Response from `GET /api/v1/fills`.
@@ -1050,6 +1062,9 @@ pub struct SettledRow {
     pub t: u64,
     /// Numeric instrument identifier.
     pub instrument: u32,
+    /// Optional position leg settled in hedge mode (`long` or `short`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position_side: Option<PositionSide>,
     /// Signed position lots closed by expiry.
     pub lots: SignedLots,
     /// Settlement price as an exact decimal string.
@@ -1123,6 +1138,9 @@ pub struct PositionView {
     pub position_id: String,
     /// Numeric instrument identifier.
     pub instrument: u32,
+    /// Optional position leg in hedge mode (`long` or `short`; omitted in one-way mode or spot).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position_side: Option<PositionSide>,
     /// Signed open position quantity in lots.
     pub lots: SignedLots,
     /// Signed cash basis of the open position in cash quanta.
@@ -1168,6 +1186,15 @@ pub struct AccountPreviousRun {
     pub funding: CashQuanta,
 }
 
+/// Request and response body for `GET /api/v1/account/position-mode` and
+/// `PUT /api/v1/account/position-mode`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PositionModeBody {
+    /// Account position mode (`oneWay` or `hedge`).
+    pub mode: PositionMode,
+}
+
 /// Response from `GET /api/v1/account`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1185,6 +1212,13 @@ pub struct AccountAnswer {
         deserialize_with = "str_num::deserialize_u64"
     )]
     pub t: u64,
+    /// Account position mode (`oneWay` or `hedge`), when returned by the server.
+    #[serde(
+        default,
+        rename = "positionMode",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub position_mode: Option<PositionMode>,
     /// Number of open positions at `seq` (encoded as a JSON integer).
     pub position_count: u64,
     /// Last released collateral view totals (`None` before the first view).
@@ -1678,6 +1712,33 @@ impl RestClient {
         self.get_json("/api/v1/account", &[]).await
     }
 
+    /// Fetches the account's position mode via `GET /api/v1/account/position-mode`
+    /// (authenticated, trade scope).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Http`], [`Error::Api`], or [`Error::Json`].
+    pub async fn position_mode(&self) -> Result<PositionModeBody> {
+        self.get_json("/api/v1/account/position-mode", &[]).await
+    }
+
+    /// Sets the account's position mode via `PUT /api/v1/account/position-mode`
+    /// (authenticated, trade scope).
+    ///
+    /// Mode changes succeed only when the account holds no open derivative position,
+    /// no live derivative order, and no open derivative trigger. Otherwise the server
+    /// returns `409 Conflict` (`OpenPosition`, `LiveOrder`, or `OpenTrigger`), which
+    /// can be parsed via [`crate::types::PositionModeRejectReason::from_api_error`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Http`], [`Error::Api`] (including `409` conflict reasons),
+    /// or [`Error::Json`].
+    pub async fn set_position_mode(&self, mode: PositionMode) -> Result<PositionModeBody> {
+        self.put_json("/api/v1/account/position-mode", &PositionModeBody { mode })
+            .await
+    }
+
     /// Fetches `GET /api/v1/positions` with optional filters and pagination (authenticated).
     ///
     /// # Errors
@@ -2005,6 +2066,7 @@ mod tests {
                 tif: Some(Tif::Gtc),
                 post_only: true,
                 reduce_only: false,
+                position_side: None,
             })
             .await
             .unwrap();
@@ -2035,6 +2097,7 @@ mod tests {
                 tif: None,
                 post_only: false,
                 reduce_only: true,
+                position_side: None,
             })
             .await
             .unwrap();
@@ -2057,6 +2120,7 @@ mod tests {
                 tif: Some(Tif::Gtc),
                 post_only: true,
                 reduce_only: false,
+                position_side: None,
             })
             .await
             .unwrap_err();
@@ -2200,6 +2264,7 @@ mod tests {
                 tif: None,
                 reduce_only: true,
                 oco: Some(99),
+                position_side: None,
             })
             .await
             .unwrap();
@@ -2567,6 +2632,7 @@ mod tests {
                 tif: Some(Tif::Gtc),
                 post_only: false,
                 reduce_only: false,
+                position_side: None,
             })
             .await
             .unwrap();
@@ -2716,6 +2782,7 @@ mod tests {
             tif: Some(Tif::Ioc),
             post_only: false,
             reduce_only: false,
+            position_side: None,
         };
 
         // 422 with BookRefused, reports[0].text = "InsufficientLiquidity", subCode = 13
@@ -2788,5 +2855,110 @@ mod tests {
             other => panic!("expected Error::Api, got {other:?}"),
         }
         assert_eq!(err.to_string(), "api error (status 400): InvalidOrder");
+    }
+
+    #[tokio::test]
+    async fn rest_hedge_mode_position_mode_get_put_and_409_reasons() {
+        use crate::types::PositionModeRejectReason;
+
+        // GET /api/v1/account/position-mode
+        let (base, handle) = spawn_mock_http("200 OK", r#"{"mode":"oneWay"}"#).await;
+        let client = RestClient::new(base, Some("tok")).unwrap();
+        let mode = client.position_mode().await.unwrap();
+        assert_eq!(
+            mode,
+            PositionModeBody {
+                mode: PositionMode::OneWay
+            }
+        );
+        assert!(
+            handle
+                .await
+                .unwrap()
+                .starts_with("GET /api/v1/account/position-mode HTTP/1.1")
+        );
+
+        // PUT /api/v1/account/position-mode
+        let (base, handle) = spawn_mock_http("200 OK", r#"{"mode":"hedge"}"#).await;
+        let client = RestClient::new(base, Some("tok")).unwrap();
+        let updated = client.set_position_mode(PositionMode::Hedge).await.unwrap();
+        assert_eq!(
+            updated,
+            PositionModeBody {
+                mode: PositionMode::Hedge
+            }
+        );
+        let req = handle.await.unwrap();
+        assert!(req.starts_with("PUT /api/v1/account/position-mode HTTP/1.1"));
+        assert!(req.contains(r#""mode":"hedge""#));
+
+        // 409 Conflict reasons: OpenPosition, LiveOrder, OpenTrigger
+        for (reason_str, expected) in [
+            ("OpenPosition", PositionModeRejectReason::OpenPosition),
+            ("LiveOrder", PositionModeRejectReason::LiveOrder),
+            ("OpenTrigger", PositionModeRejectReason::OpenTrigger),
+        ] {
+            let body: &'static str = match reason_str {
+                "OpenPosition" => r#"{"reason":"OpenPosition"}"#,
+                "LiveOrder" => r#"{"reason":"LiveOrder"}"#,
+                _ => r#"{"reason":"OpenTrigger"}"#,
+            };
+            let (base, _) = spawn_mock_http("409 Conflict", body).await;
+            let client = RestClient::new(base, Some("tok")).unwrap();
+            let err = client
+                .set_position_mode(PositionMode::OneWay)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                PositionModeRejectReason::from_api_error(&err),
+                Some(expected)
+            );
+        }
+
+        // Hedge-mode NewOrderBody serializes positionSide; one-way omits it.
+        let hedge_order = NewOrderBody {
+            cl_ord_id: 5001,
+            instrument: Some(1),
+            symbol: None,
+            side: Side::Sell,
+            qty: Lots(2),
+            ord_type: OrderType::Market,
+            price: None,
+            tif: None,
+            post_only: false,
+            reduce_only: false,
+            position_side: Some(PositionSide::Short),
+        };
+        let hedge_json = serde_json::to_string(&hedge_order).unwrap();
+        assert!(hedge_json.contains(r#""positionSide":"short""#));
+
+        let one_way_order = NewOrderBody {
+            position_side: None,
+            ..hedge_order
+        };
+        assert!(
+            !serde_json::to_string(&one_way_order)
+                .unwrap()
+                .contains("positionSide")
+        );
+
+        // AccountAnswer + PositionView + OpenOrder + SettledRow hedge fields
+        let account_json = r#"{
+            "seq": "200",
+            "t": "1000",
+            "positionMode": "hedge",
+            "positionCount": 2,
+            "settled": [
+                {"seq":"199","t":"999","instrument":2,"positionSide":"long","lots":"3","price":"100.0","cash":"500"}
+            ]
+        }"#;
+        let acct: AccountAnswer = serde_json::from_str(account_json).unwrap();
+        assert_eq!(acct.position_mode, Some(PositionMode::Hedge));
+        assert_eq!(acct.settled[0].position_side, Some(PositionSide::Long));
+
+        let pos_json = r#"{"positionId":"1:short","instrument":1,"positionSide":"short","lots":"-3","basis":"-300","realised":"0","fees":"0","funding":"0"}"#;
+        let pos: PositionView = serde_json::from_str(pos_json).unwrap();
+        assert_eq!(pos.position_id, "1:short");
+        assert_eq!(pos.position_side, Some(PositionSide::Short));
     }
 }
