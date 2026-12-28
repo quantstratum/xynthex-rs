@@ -29,6 +29,13 @@ use crate::types::{
 /// WebSocket protocol version sent in `hello`.
 pub const WS_PROTOCOL_VERSION: u32 = 1;
 
+/// Maximum serialized UTF-8 byte length of a single outgoing WebSocket text frame (64 KiB).
+///
+/// Outgoing messages exceeding this limit are rejected locally by [`WsClient::send_message`]
+/// (and all typed send helpers such as [`WsClient::subscribe`]) with [`Error::InvalidConfig`]
+/// before writing anything to the socket, keeping the connection open.
+pub const WS_MAX_MESSAGE_BYTES: usize = 65_536;
+
 /// Default maximum number of unread incoming WebSocket messages buffered by
 /// [`WsClient`] before closing the connection with [`Error::SlowConsumer`].
 pub const DEFAULT_WS_MAX_QUEUE: usize = 4096;
@@ -1088,15 +1095,25 @@ impl WsClient {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::SlowConsumer`] if the unread queue previously overflowed,
-    /// [`Error::HeartbeatTimeout`] if the server went silent past the liveness limit,
-    /// [`Error::ConnectionClosed`] if the connection has already closed,
-    /// or [`Error::Json`] / [`Error::WebSocket`].
+    /// Returns [`Error::InvalidConfig`] if the serialized JSON frame exceeds
+    /// [`WS_MAX_MESSAGE_BYTES`] (`65,536` bytes), without writing to the socket
+    /// or closing the connection. Also returns [`Error::SlowConsumer`] if the
+    /// unread queue previously overflowed, [`Error::HeartbeatTimeout`] if the
+    /// server went silent past the liveness limit, [`Error::ConnectionClosed`]
+    /// if the connection has already closed, or [`Error::Json`] /
+    /// [`Error::WebSocket`].
     pub async fn send_message(&mut self, msg: &ClientMessage) -> Result<()> {
         if let Some(err) = self.closed_error() {
             return Err(err);
         }
         let text = serde_json::to_string(msg)?;
+        if text.len() > WS_MAX_MESSAGE_BYTES {
+            return Err(Error::InvalidConfig(format!(
+                "WebSocket message size {} bytes exceeds limit of {} bytes",
+                text.len(),
+                WS_MAX_MESSAGE_BYTES
+            )));
+        }
         let mut w = self.writer.lock().await;
         if let Some(err) = self.closed_error() {
             return Err(err);
@@ -1121,7 +1138,12 @@ impl WsClient {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Json`] or [`Error::WebSocket`].
+    /// Returns [`Error::InvalidConfig`] if the serialized JSON frame exceeds
+    /// [`WS_MAX_MESSAGE_BYTES`] (`65,536` bytes) (for example with an oversized
+    /// `instruments` list), without writing to the socket or closing the
+    /// connection. Also returns [`Error::SlowConsumer`],
+    /// [`Error::HeartbeatTimeout`], [`Error::ConnectionClosed`],
+    /// [`Error::Json`], or [`Error::WebSocket`].
     pub async fn subscribe(
         &mut self,
         id: u32,
@@ -1145,7 +1167,11 @@ impl WsClient {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Json`] or [`Error::WebSocket`].
+    /// Returns [`Error::InvalidConfig`] if the serialized JSON frame exceeds
+    /// [`WS_MAX_MESSAGE_BYTES`] (`65,536` bytes), without writing to the socket
+    /// or closing the connection. Also returns [`Error::SlowConsumer`],
+    /// [`Error::HeartbeatTimeout`], [`Error::ConnectionClosed`],
+    /// [`Error::Json`], or [`Error::WebSocket`].
     pub async fn unsubscribe(
         &mut self,
         id: u32,
@@ -2353,5 +2379,157 @@ mod tests {
             "expected ConnectionClosed, got {err:?}"
         );
         assert_eq!(client.close_reason(), None);
+    }
+
+    fn subscribe_instruments_for_exact_len(id: u32, target_bytes: usize) -> Vec<u32> {
+        let base_len = serde_json::to_string(&ClientMessage::Subscribe {
+            id,
+            scope: WsScope::Instruments,
+            instruments: Some(Vec::new()),
+        })
+        .unwrap()
+        .len();
+        assert!(target_bytes > base_len);
+        let payload_bytes = target_bytes - base_len;
+        // k elements of `1` serialize to `2*k - 1` bytes (`1,1,...,1`).
+        let count = payload_bytes.div_ceil(2);
+        let mut instruments = vec![1u32; count];
+        let current_len = base_len + (2 * count - 1);
+        let diff = target_bytes - current_len;
+        // Adjust the last element's digit count (1 -> 1 byte, 10 -> 2 bytes, etc.).
+        if diff > 0 {
+            let last = instruments.last_mut().unwrap();
+            *last = 10u32.pow(u32::try_from(diff).unwrap());
+        }
+        let serialized = serde_json::to_string(&ClientMessage::Subscribe {
+            id,
+            scope: WsScope::Instruments,
+            instruments: Some(instruments.clone()),
+        })
+        .unwrap();
+        assert_eq!(serialized.len(), target_bytes);
+        instruments
+    }
+
+    #[tokio::test]
+    async fn ws_rejects_oversized_message_locally_allows_exact_limit_and_keeps_connection_usable() {
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::accept_async;
+
+        let exact_limit_instruments = subscribe_instruments_for_exact_len(1, WS_MAX_MESSAGE_BYTES);
+        let over_limit_instruments =
+            subscribe_instruments_for_exact_len(2, WS_MAX_MESSAGE_BYTES + 1);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        // Gate so the server checks that no frame arrives while the client attempts the oversized send.
+        let oversized_attempted = Arc::new(Notify::new());
+        let server_oversized_attempted = Arc::clone(&oversized_attempted);
+        let server_checked_silence = Arc::new(Notify::new());
+        let client_server_checked_silence = Arc::clone(&server_checked_silence);
+
+        let server = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(sock).await.unwrap();
+
+            let hello = ws.next().await.unwrap().unwrap();
+            assert!(matches!(hello, Message::Text(_)));
+            ws.send(Message::Text(
+                r#"{"type":"welcome","protocol":1,"feed":1}"#.into(),
+            ))
+            .await
+            .unwrap();
+
+            // 1. Expect the exact 65,536-byte subscribe frame.
+            let exact_frame = tokio::time::timeout(Duration::from_secs(2), ws.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let Message::Text(exact_text) = exact_frame else {
+                panic!("expected Text frame for exact-limit message, got {exact_frame:?}");
+            };
+            assert_eq!(exact_text.len(), WS_MAX_MESSAGE_BYTES);
+            ws.send(Message::Text(
+                r#"{"type":"subscribed","id":1,"scope":"instruments"}"#.into(),
+            ))
+            .await
+            .unwrap();
+
+            // 2. Wait until the client has attempted the 65,537-byte send and verify nothing arrived.
+            server_oversized_attempted.notified().await;
+            let nothing = tokio::time::timeout(Duration::from_millis(100), ws.next()).await;
+            assert!(
+                nothing.is_err(),
+                "expected no frame on wire for 65,537-byte message, got {nothing:?}"
+            );
+            server_checked_silence.notify_one();
+
+            // 3. Expect the subsequent valid message on the same connection and reply cleanly.
+            let followup = tokio::time::timeout(Duration::from_secs(2), ws.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let Message::Text(followup_text) = followup else {
+                panic!("expected Text frame for follow-up message, got {followup:?}");
+            };
+            let val: Value = serde_json::from_str(followup_text.as_str()).unwrap();
+            assert_eq!(val["type"], "subscribe");
+            assert_eq!(val["id"], 3);
+            assert_eq!(val["scope"], "all");
+            ws.send(Message::Text(
+                r#"{"type":"subscribed","id":3,"scope":"all"}"#.into(),
+            ))
+            .await
+            .unwrap();
+        });
+
+        let url = format!("ws://{addr}/ws");
+        let mut client = WsClient::connect(&url, "tok.test").await.unwrap();
+
+        // 1. Exactly 65,536 bytes succeeds and is received by the server.
+        client
+            .subscribe(1, WsScope::Instruments, Some(exact_limit_instruments))
+            .await
+            .unwrap();
+        let ack1 = tokio::time::timeout(Duration::from_secs(2), client.next_message())
+            .await
+            .unwrap()
+            .unwrap();
+        let ServerMessage::Subscribed(val1) = ack1 else {
+            panic!("expected Subscribed for exact-limit message, got {ack1:?}");
+        };
+        assert_eq!(val1["id"], 1);
+
+        // 2. 65,537 bytes fails locally with Error::InvalidConfig naming both 65537 and 65536.
+        let err = client
+            .subscribe(2, WsScope::Instruments, Some(over_limit_instruments))
+            .await
+            .unwrap_err();
+        let Error::InvalidConfig(ref msg) = err else {
+            panic!("expected Error::InvalidConfig for 65,537-byte message, got {err:?}");
+        };
+        assert!(
+            msg.contains("65537") && msg.contains("65536"),
+            "error message must name both 65537 and 65536, got: {msg}"
+        );
+        oversized_attempted.notify_one();
+        client_server_checked_silence.notified().await;
+
+        // 3. The same connection still sends and receives subsequent messages cleanly.
+        client.subscribe(3, WsScope::All, None).await.unwrap();
+        let ack3 = tokio::time::timeout(Duration::from_secs(2), client.next_message())
+            .await
+            .unwrap()
+            .unwrap();
+        let ServerMessage::Subscribed(val3) = ack3 else {
+            panic!("expected Subscribed for follow-up message, got {ack3:?}");
+        };
+        assert_eq!(val3["id"], 3);
+
+        client.close().await.unwrap();
+        server.await.unwrap();
     }
 }
