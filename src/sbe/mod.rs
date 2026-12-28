@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 
 //! Simple Binary Encoding (SBE 1.0) codecs and async TLS clients for Xynthex
-//! FIXP (`schemaId = 2748`), Market Data (`schemaId = 22617`, templates `1..=24`),
+//! FIXP (`schemaId = 2748`), Market Data (`schemaId = 22617`, templates `1..=25`),
 //! and Order Entry (`schemaId = 22617`, templates `100..=130`).
 
 pub mod codec;

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 
-//! SBE Market Data templates (`schemaId = 22617`, `version = 5`, templates
-//! `1..=24`) and async [`SbeMdClient`] over TLS (`xynthex.quantstratum.com:9880`).
+//! SBE Market Data templates (`schemaId = 22617`, `version = 6`, templates
+//! `1..=25`) and async [`SbeMdClient`] over TLS (`xynthex.quantstratum.com:9880`).
 
 use std::fmt;
 use std::time::Duration;
@@ -66,6 +66,20 @@ pub struct SbeBookLevel {
     pub qty: Lots,
 }
 
+/// One resting order inside SBE `BookOrders (25)` (schema version 6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SbeBookOrder {
+    /// `0` = Buy/Bid, `1` = Sell/Ask.
+    pub side: u8,
+    /// Price in integer ticks.
+    pub price: Ticks,
+    /// Exchange order ID.
+    pub order_id: u64,
+    /// Visible quantity in integer lots.
+    pub qty: Lots,
+}
+
 /// Option forward entry inside `RefSnapshot (19)`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -108,7 +122,7 @@ pub struct MdLogonAck {
     pub xyz_quantum: Dec128,
 }
 
-/// All SBE Market Data templates (`1..=24`, Schema `22617`, Version `3`).
+/// All SBE Market Data templates (`1..=25`, Schema `22617`, Version `6`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum SbeMdMessage {
@@ -131,6 +145,8 @@ pub enum SbeMdMessage {
         request_id: u32,
         /// Scope code (`0..=3`).
         scope: u8,
+        /// Whether to receive `BookOrders (25)` per-level order queues (v6 `@5`).
+        orders: bool,
         /// Instrument IDs (for `scope == 0`).
         instruments: Vec<u32>,
     },
@@ -449,6 +465,24 @@ pub enum SbeMdMessage {
         /// Definition sequence number.
         def_seq: u64,
     },
+    /// Template `25`: Per-level order queue snapshot or update (v6).
+    #[non_exhaustive]
+    BookOrders {
+        /// Feed sequence number.
+        feed_seq: u64,
+        /// Release timestamp.
+        release_t: u64,
+        /// Numeric instrument ID.
+        instrument: u32,
+        /// Instrument sequence number.
+        inst_seq: u64,
+        /// Part index (`0`-based).
+        part: u32,
+        /// Non-zero on the final part of the batch.
+        last_part: bool,
+        /// Resting orders in this part, in FIFO priority order per level.
+        orders: Vec<SbeBookOrder>,
+    },
 }
 
 /// Encodes `MdLogon (1)` into raw SBE bytes (without 4B LE length prefix).
@@ -462,16 +496,45 @@ pub fn encode_md_logon(token: &str) -> Result<Vec<u8>> {
     Ok(w.into_bytes())
 }
 
-/// Encodes `Subscribe (4)` into raw SBE bytes (without 4B LE length prefix).
+/// Encodes `Subscribe (4)` (v6, block 6) with `orders = false` into raw SBE bytes
+/// (without 4B LE length prefix).
+///
+/// Use [`encode_subscribe_with_orders`] to request per-level `BookOrders (25)` queues.
 ///
 /// # Errors
 ///
 /// Returns [`Error::Overflow`] if `instruments.len() > u16::MAX`.
 pub fn encode_subscribe(request_id: u32, scope: SbeScope, instruments: &[u32]) -> Result<Vec<u8>> {
-    encode_sub_unsub(4, request_id, scope, instruments)
+    encode_subscribe_with_orders(request_id, scope, instruments, false)
 }
 
-/// Encodes `Unsubscribe (5)` into raw SBE bytes (without 4B LE length prefix).
+/// Encodes `Subscribe (4)` (v6, block 6) with an explicit `orders` flag into raw SBE bytes
+/// (without 4B LE length prefix).
+///
+/// When `orders` is `true`, sets `Subscribe.orders = 1` at offset 5 so the server follows
+/// each `BookSnapshot (10)` and `BookDelta (11)` with `BookOrders (25)`.
+///
+/// # Errors
+///
+/// Returns [`Error::Overflow`] if `instruments.len() > u16::MAX`.
+pub fn encode_subscribe_with_orders(
+    request_id: u32,
+    scope: SbeScope,
+    instruments: &[u32],
+    orders: bool,
+) -> Result<Vec<u8>> {
+    let mut w = SbeWriter::with_header(app_header(6, 4));
+    w.write_u32(request_id);
+    w.write_u8(scope.to_wire());
+    w.write_u8(u8::from(orders));
+    w.write_group_header(4, instruments.len())?;
+    for &inst in instruments {
+        w.write_u32(inst);
+    }
+    Ok(w.into_bytes())
+}
+
+/// Encodes `Unsubscribe (5)` (block 5) into raw SBE bytes (without 4B LE length prefix).
 ///
 /// # Errors
 ///
@@ -481,16 +544,7 @@ pub fn encode_unsubscribe(
     scope: SbeScope,
     instruments: &[u32],
 ) -> Result<Vec<u8>> {
-    encode_sub_unsub(5, request_id, scope, instruments)
-}
-
-fn encode_sub_unsub(
-    template_id: u16,
-    request_id: u32,
-    scope: SbeScope,
-    instruments: &[u32],
-) -> Result<Vec<u8>> {
-    let mut w = SbeWriter::with_header(app_header(5, template_id));
+    let mut w = SbeWriter::with_header(app_header(5, 5));
     w.write_u32(request_id);
     w.write_u8(scope.to_wire());
     w.write_group_header(4, instruments.len())?;
@@ -500,7 +554,7 @@ fn encode_sub_unsub(
     Ok(w.into_bytes())
 }
 
-/// Decodes any SBE Market Data template (`1..=24`, Schema `22617`) from raw SBE bytes.
+/// Decodes any SBE Market Data template (`1..=25`, Schema `22617`) from raw SBE bytes.
 ///
 /// # Errors
 ///
@@ -550,6 +604,11 @@ pub fn decode_md_message(payload: &[u8]) -> Result<SbeMdMessage> {
         4 | 5 => {
             let request_id = r.read_u32()?;
             let scope = r.read_u8()?;
+            let orders = if hdr.template_id == 4 && hdr.version >= 6 && hdr.block_length >= 6 {
+                r.read_u8()? != 0
+            } else {
+                false
+            };
             r.seek(block_end)?;
             let (grp_block, count) = r.read_group_header()?;
             let mut instruments = Vec::with_capacity(usize::from(count));
@@ -566,6 +625,7 @@ pub fn decode_md_message(payload: &[u8]) -> Result<SbeMdMessage> {
                 Ok(SbeMdMessage::Subscribe {
                     request_id,
                     scope,
+                    orders,
                     instruments,
                 })
             } else {
@@ -923,6 +983,43 @@ pub fn decode_md_message(payload: &[u8]) -> Result<SbeMdMessage> {
                 def_seq,
             })
         }
+        25 => {
+            let feed_seq = r.read_u64()?;
+            let release_t = r.read_u64()?;
+            let instrument = r.read_u32()?;
+            let inst_seq = r.read_u64()?;
+            let part = r.read_u32()?;
+            let last_part = r.read_u8()? != 0;
+            r.seek(block_end)?;
+            let (grp_block, count) = r.read_group_header()?;
+            let mut orders = Vec::with_capacity(usize::from(count));
+            for _ in 0..count {
+                let entry_start = r.position();
+                let side = r.read_u8()?;
+                let price = r.read_ticks128()?;
+                let order_id = r.read_u64()?;
+                let qty = Lots(r.read_u64()?);
+                orders.push(SbeBookOrder {
+                    side,
+                    price,
+                    order_id,
+                    qty,
+                });
+                let next = entry_start
+                    .checked_add(usize::from(grp_block))
+                    .ok_or(Error::Overflow("book order offset"))?;
+                r.seek(next)?;
+            }
+            Ok(SbeMdMessage::BookOrders {
+                feed_seq,
+                release_t,
+                instrument,
+                inst_seq,
+                part,
+                last_part,
+                orders,
+            })
+        }
         other => Err(Error::SbeCodec(format!(
             "unknown sbe-md template id: {other}"
         ))),
@@ -1041,7 +1138,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SbeMdClient<S> {
         }
     }
 
-    /// Sends a `Subscribe (4)` frame.
+    /// Sends a `Subscribe (4)` frame with `orders = false`.
+    ///
+    /// Use [`Self::subscribe_with_orders`] to opt in to `BookOrders (25)` per-level order queues.
     ///
     /// # Errors
     ///
@@ -1053,10 +1152,30 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SbeMdClient<S> {
         scope: SbeScope,
         instruments: &[u32],
     ) -> Result<()> {
+        self.subscribe_with_orders(request_id, scope, instruments, false)
+            .await
+    }
+
+    /// Sends a `Subscribe (4)` frame with an explicit `orders` flag.
+    ///
+    /// When `orders` is `true`, sets `Subscribe.orders = 1` (schema version 6) so the
+    /// server publishes `BookOrders (25)` after each `BookSnapshot (10)` and `BookDelta (11)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::HeartbeatTimeout`], [`Error::ConnectionClosed`], [`Error::Io`],
+    /// [`Error::SbeCodec`], or [`Error::Overflow`].
+    pub async fn subscribe_with_orders(
+        &mut self,
+        request_id: u32,
+        scope: SbeScope,
+        instruments: &[u32],
+        orders: bool,
+    ) -> Result<()> {
         if let Some(err) = self.closed_error() {
             return Err(err);
         }
-        let raw = encode_subscribe(request_id, scope, instruments)?;
+        let raw = encode_subscribe_with_orders(request_id, scope, instruments, orders)?;
         self.send_framed(&raw).await
     }
 
@@ -1195,13 +1314,97 @@ mod tests {
         let sub = encode_subscribe(7, SbeScope::Instruments, &[1, 42]).unwrap();
         let shdr = SbeHeader::read_from(&sub).unwrap();
         assert_eq!(shdr.template_id, 4);
-        assert_eq!(shdr.block_length, 5);
+        assert_eq!(shdr.block_length, 6);
+        assert_eq!(shdr.version, 6);
         assert_eq!(
             decode_md_message(&sub).unwrap(),
             SbeMdMessage::Subscribe {
                 request_id: 7,
                 scope: 0,
+                orders: false,
                 instruments: vec![1, 42]
+            }
+        );
+
+        let sub_orders = encode_subscribe_with_orders(8, SbeScope::All, &[], true).unwrap();
+        let shdr_orders = SbeHeader::read_from(&sub_orders).unwrap();
+        assert_eq!(shdr_orders.template_id, 4);
+        assert_eq!(shdr_orders.block_length, 6);
+        assert_eq!(shdr_orders.version, 6);
+        assert_eq!(sub_orders[8 + 5], 1);
+        assert_eq!(
+            decode_md_message(&sub_orders).unwrap(),
+            SbeMdMessage::Subscribe {
+                request_id: 8,
+                scope: 1,
+                orders: true,
+                instruments: vec![]
+            }
+        );
+
+        // Legacy v5 Subscribe (blockLength = 5) decodes cleanly with orders = false.
+        let mut v5_sub = SbeWriter::with_header(SbeHeader {
+            block_length: 5,
+            template_id: 4,
+            schema_id: SCHEMA_ID_APP,
+            version: 5,
+        });
+        v5_sub.write_u32(9);
+        v5_sub.write_u8(0);
+        v5_sub.write_group_header(4, 1).unwrap();
+        v5_sub.write_u32(99);
+        assert_eq!(
+            decode_md_message(&v5_sub.into_bytes()).unwrap(),
+            SbeMdMessage::Subscribe {
+                request_id: 9,
+                scope: 0,
+                orders: false,
+                instruments: vec![99],
+            }
+        );
+
+        // Template 25: BookOrders (v6, blockLength = 33, group blockLength = 33)
+        let mut bo = SbeWriter::with_header(app_header(33, 25));
+        bo.write_u64(500); // feedSeq@0
+        bo.write_u64(600); // releaseT@8
+        bo.write_u32(42); // instrument@16
+        bo.write_u64(17); // instSeq@20
+        bo.write_u32(0); // part@28
+        bo.write_u8(1); // lastPart@32
+        bo.write_group_header(33, 2).unwrap();
+        bo.write_u8(0); // side@0 (bid)
+        bo.write_ticks128(Ticks(3001)); // price@1
+        bo.write_u64(5001); // orderId@17
+        bo.write_u64(2); // qty@25
+        bo.write_u8(1); // side@0 (ask)
+        bo.write_ticks128(Ticks(3005)); // price@1
+        bo.write_u64(5002); // orderId@17
+        bo.write_u64(7); // qty@25
+        let bo_bytes = bo.into_bytes();
+        assert_eq!(bo_bytes.len(), 8 + 33 + 4 + 2 * 33);
+        assert_eq!(
+            decode_md_message(&bo_bytes).unwrap(),
+            SbeMdMessage::BookOrders {
+                feed_seq: 500,
+                release_t: 600,
+                instrument: 42,
+                inst_seq: 17,
+                part: 0,
+                last_part: true,
+                orders: vec![
+                    SbeBookOrder {
+                        side: 0,
+                        price: Ticks(3001),
+                        order_id: 5001,
+                        qty: Lots(2),
+                    },
+                    SbeBookOrder {
+                        side: 1,
+                        price: Ticks(3005),
+                        order_id: 5002,
+                        qty: Lots(7),
+                    },
+                ],
             }
         );
     }

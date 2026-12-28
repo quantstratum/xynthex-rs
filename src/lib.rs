@@ -18,6 +18,7 @@
 #![deny(missing_docs)]
 
 pub mod auth;
+pub mod book;
 pub mod error;
 pub mod fix;
 pub mod rest;
@@ -27,7 +28,7 @@ pub mod types;
 pub mod ws;
 
 /// Target Xynthex server release that this client version is built and verified against.
-pub const XYNTHEX_SERVER_VERSION: &str = "1.2.80";
+pub const XYNTHEX_SERVER_VERSION: &str = "1.2.83";
 
 pub use auth::{
     AccountRole, ApiKeyList, ApiKeyRecord, AuthClient, CreateApiKeyBody, CreatedApiKey,
@@ -35,7 +36,9 @@ pub use auth::{
     KeyScope, LoggedOut, MAX_DEPOSIT_QUANTA, PublicConfig, PublicEndpoints, Revoked,
     UpdateAccountBody, UserKind, UserView, bootstrap_guest,
 };
+pub use book::{LocalBook, LocalBookLevel, OrderQueuePosition};
 pub use error::{Error, Result};
+pub use rest::LevelOrder;
 pub use trading::{
     CancelAllResult, CancelFailure, CloseAllPlan, CloseAllResult, CloseOptions, CloseOrderFailure,
     CloseOrderTicket, ClosePositionPlan, ClosePositionResult, CloseSkipReason, InstrumentLimits,
@@ -49,4 +52,4 @@ pub use types::{
     MassCancelScope, MassCancelSide, PositionMode, PositionModeRejectReason, PositionSide,
     ReasonCode, SignedLots, Ticks, TriggerReject,
 };
-pub use ws::{DEFAULT_WS_MAX_QUEUE, WS_MAX_MESSAGE_BYTES, WsCloseInfo};
+pub use ws::{DEFAULT_WS_MAX_QUEUE, SubscribeOptions, WS_MAX_MESSAGE_BYTES, WsCloseInfo};

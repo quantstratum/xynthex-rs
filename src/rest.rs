@@ -491,8 +491,32 @@ pub struct FundingAnswer {
     pub release_t: u64,
 }
 
-/// Single L2 price level in a book snapshot.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// One resting order in a book price level's FIFO queue (first to trade first).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub struct LevelOrder {
+    /// Exchange order identifier (matches the owner's execution reports).
+    #[serde(
+        serialize_with = "str_num::serialize_u64",
+        deserialize_with = "str_num::deserialize_u64"
+    )]
+    pub order_id: u64,
+    /// Visible quantity in lots shown in the book.
+    pub qty: Lots,
+}
+
+impl LevelOrder {
+    /// Creates a new [`LevelOrder`].
+    #[must_use]
+    #[inline]
+    pub const fn new(order_id: u64, qty: Lots) -> Self {
+        Self { order_id, qty }
+    }
+}
+
+/// Single L2/L3 price level in a book snapshot or delta.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[non_exhaustive]
 pub struct BookLevel {
@@ -500,8 +524,13 @@ pub struct BookLevel {
     pub side: Side,
     /// Level price in ticks.
     pub price: Ticks,
-    /// Aggregate quantity in lots.
+    /// Aggregate visible quantity in lots.
     pub qty: Lots,
+    /// Resting orders at this price level, first to trade first.
+    ///
+    /// Present only when requested (`orders=true` on REST or `"orders": true` on WebSocket).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orders: Option<Vec<LevelOrder>>,
 }
 
 /// L2 order book snapshot returned by `GET /api/v1/book/{id}`.
@@ -776,6 +805,9 @@ pub struct OpenOrder {
     /// Optional position leg in hedge mode (`long` or `short`; omitted in one-way mode or spot).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub position_side: Option<PositionSide>,
+    /// Optional visible display quantity in lots for an iceberg order (omitted for plain orders).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_qty: Option<Lots>,
     /// Limit price in ticks.
     pub price: Ticks,
     /// Open remaining quantity in lots.
@@ -853,6 +885,9 @@ pub struct OrderAnswer {
     /// Optional position leg in hedge mode (`long` or `short`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub position_side: Option<PositionSide>,
+    /// Optional visible display quantity in lots for an iceberg order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_qty: Option<Lots>,
     /// Execution reports generated for this request, in order.
     #[serde(default)]
     pub reports: Vec<Value>,
@@ -916,6 +951,9 @@ pub struct NewOrderBody {
     /// Optional position leg in hedge mode (`long` or `short`; omitted when `None`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub position_side: Option<PositionSide>,
+    /// Optional visible display quantity in lots for an iceberg order (omitted when `None`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_qty: Option<Lots>,
 }
 
 /// Request body for `PUT /api/v1/orders/{orderId}` and `PUT /api/v1/client-orders/{clOrdId}`.
@@ -1576,13 +1614,33 @@ impl RestClient {
         self.get_json(&format!("/api/v1/funding/{id}"), &[]).await
     }
 
-    /// Fetches `GET /api/v1/book/{id}` (authenticated).
+    /// Fetches `GET /api/v1/book/{id}` (authenticated) without per-level order queues.
+    ///
+    /// Use [`Self::book_with_orders`] to pass `orders=true` and receive each level's
+    /// FIFO order queue.
     ///
     /// # Errors
     ///
     /// Returns [`Error::Http`], [`Error::Api`], or [`Error::Json`].
     pub async fn book(&self, id: u32) -> Result<BookAnswer> {
-        self.get_json(&format!("/api/v1/book/{id}"), &[]).await
+        self.book_with_orders(id, false).await
+    }
+
+    /// Fetches `GET /api/v1/book/{id}` with optional `orders=true` (authenticated).
+    ///
+    /// When `orders` is `true`, passes `?orders=true` so each [`BookLevel`] carries
+    /// its [`BookLevel::orders`] queue in FIFO priority order. When `false`, omits
+    /// the query parameter for backward compatibility with pre-1.2.83 servers.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Http`], [`Error::Api`], or [`Error::Json`].
+    pub async fn book_with_orders(&self, id: u32, orders: bool) -> Result<BookAnswer> {
+        let mut params = Vec::new();
+        if orders {
+            params.push(("orders", "true".to_owned()));
+        }
+        self.get_json(&format!("/api/v1/book/{id}"), &params).await
     }
 
     /// Fetches `GET /api/v1/trades/{id}` with optional `limit` query parameter (authenticated).
@@ -2138,6 +2196,7 @@ mod tests {
                 post_only: true,
                 reduce_only: false,
                 position_side: None,
+                display_qty: None,
             })
             .await
             .unwrap();
@@ -2151,6 +2210,7 @@ mod tests {
         assert!(!req.contains("\"symbol\""));
         assert!(req.contains("\"postOnly\":true"));
         assert!(!req.contains("reduceOnly"));
+        assert!(!req.contains("displayQty"));
 
         // POST /api/v1/orders (202 Accepted -> pending)
         let pending_resp = r#"{"outcome":"pending","clOrdId":"1002","reports":[]}"#;
@@ -2169,6 +2229,7 @@ mod tests {
                 post_only: false,
                 reduce_only: true,
                 position_side: None,
+                display_qty: None,
             })
             .await
             .unwrap();
@@ -2192,6 +2253,7 @@ mod tests {
                 post_only: true,
                 reduce_only: false,
                 position_side: None,
+                display_qty: None,
             })
             .await
             .unwrap_err();
@@ -2704,6 +2766,7 @@ mod tests {
                 post_only: false,
                 reduce_only: false,
                 position_side: None,
+                display_qty: None,
             })
             .await
             .unwrap();
@@ -2854,6 +2917,7 @@ mod tests {
             post_only: false,
             reduce_only: false,
             position_side: None,
+            display_qty: None,
         };
 
         // 422 with BookRefused, reports[0].text = "InsufficientLiquidity", subCode = 13
@@ -2999,6 +3063,7 @@ mod tests {
             post_only: false,
             reduce_only: false,
             position_side: Some(PositionSide::Short),
+            display_qty: None,
         };
         let hedge_json = serde_json::to_string(&hedge_order).unwrap();
         assert!(hedge_json.contains(r#""positionSide":"short""#));
@@ -3145,5 +3210,70 @@ mod tests {
         let legacy_status: StatusAnswer =
             serde_json::from_str(r#"{"runId":"r0","phase":"live","sealed":false}"#).unwrap();
         assert_eq!(legacy_status.arbitrage, None);
+    }
+
+    #[tokio::test]
+    async fn rest_iceberg_display_qty_and_book_with_orders() {
+        // POST /api/v1/orders with displayQty
+        let place_resp = r#"{"outcome":"accepted","orderId":"5001","clOrdId":"13","status":"new","cumQty":"0","leaves":"10","displayQty":"2","reports":[{"type":"orderAccepted","orderId":"5001","displayQty":"2"}]}"#;
+        let (base, handle) = spawn_mock_http("200 OK", place_resp).await;
+        let client = RestClient::new(base, Some("tok")).unwrap();
+        let ans = client
+            .place_order(&NewOrderBody {
+                cl_ord_id: 13,
+                instrument: Some(42),
+                symbol: None,
+                side: Side::Buy,
+                qty: Lots(10),
+                ord_type: OrderType::Limit,
+                price: Some(Ticks(3001)),
+                tif: Some(Tif::Gtc),
+                post_only: false,
+                reduce_only: false,
+                position_side: None,
+                display_qty: Some(Lots(2)),
+            })
+            .await
+            .unwrap();
+        assert_eq!(ans.outcome, OrderOutcome::Accepted);
+        assert_eq!(ans.display_qty, Some(Lots(2)));
+        let req = handle.await.unwrap();
+        assert!(req.contains(r#""displayQty":"2""#));
+
+        // GET /api/v1/orders decodes optional displayQty on OpenOrder
+        let orders_resp = r#"{"orders":[{"orderId":"5001","clOrdId":"13","session":2,"instrument":42,"side":"buy","displayQty":"2","price":"3001","leaves":"6","cumQty":"4","status":"partiallyFilled"},{"orderId":"5002","clOrdId":"14","session":2,"instrument":42,"side":"sell","price":"3005","leaves":"5","cumQty":"0","status":"new"}]}"#;
+        let (base, _) = spawn_mock_http("200 OK", orders_resp).await;
+        let client = RestClient::new(base, Some("tok")).unwrap();
+        let open = client.orders().await.unwrap();
+        assert_eq!(open.orders.len(), 2);
+        assert_eq!(open.orders[0].display_qty, Some(Lots(2)));
+        assert_eq!(open.orders[1].display_qty, None);
+
+        // GET /api/v1/book/{id}?orders=true vs default GET /api/v1/book/{id}
+        let book_resp = r#"{"book":{"instrument":42,"instSeq":"7","levels":[{"side":"bid","price":"3001","qty":"5","orders":[{"orderId":"5001","qty":"2"},{"orderId":"5003","qty":"3"}]}]},"feedSeq":"10","releaseT":"1000"}"#;
+        let (base, handle) = spawn_mock_http("200 OK", book_resp).await;
+        let client = RestClient::new(base, Some("tok")).unwrap();
+        let book_l3 = client.book_with_orders(42, true).await.unwrap();
+        let req_l3 = handle.await.unwrap();
+        assert!(req_l3.starts_with("GET /api/v1/book/42?orders=true HTTP/1.1"));
+        assert_eq!(book_l3.book.levels.len(), 1);
+        assert_eq!(
+            book_l3.book.levels[0].orders.as_deref(),
+            Some(
+                [
+                    LevelOrder::new(5001, Lots(2)),
+                    LevelOrder::new(5003, Lots(3)),
+                ]
+                .as_slice()
+            )
+        );
+
+        let book_l2_resp = r#"{"book":{"instrument":42,"instSeq":"7","levels":[{"side":"bid","price":"3001","qty":"5"}]},"feedSeq":"10","releaseT":"1000"}"#;
+        let (base, handle) = spawn_mock_http("200 OK", book_l2_resp).await;
+        let client = RestClient::new(base, Some("tok")).unwrap();
+        let book_l2 = client.book(42).await.unwrap();
+        let req_l2 = handle.await.unwrap();
+        assert!(req_l2.starts_with("GET /api/v1/book/42 HTTP/1.1"));
+        assert_eq!(book_l2.book.levels[0].orders, None);
     }
 }
