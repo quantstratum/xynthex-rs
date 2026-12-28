@@ -21,9 +21,12 @@ use tokio_tungstenite::tungstenite::{Error as TungsteniteError, Message};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 
 use crate::error::{Error, Result};
+use crate::rest::{
+    ClosedTotals, EquityPoint, Liquidation, MarkGreeks, PositionView, SettledRow, UnderlyingGreeks,
+};
 use crate::types::{
-    CodMode, Lots, OrderLookupBy, OrderType, PositionMode, PositionModeRejectReason, PositionSide,
-    Side, Ticks, Tif, TriggerOp, TriggerSource, str_num,
+    CashQuanta, CodMode, Lots, OrderLookupBy, OrderType, PositionMode, PositionModeRejectReason,
+    PositionSide, Side, Ticks, Tif, TriggerOp, TriggerSource, str_num,
 };
 
 /// WebSocket protocol version sent in `hello`.
@@ -133,6 +136,10 @@ pub enum ClientMessage {
         /// Instrument IDs (only included when `scope == WsScope::Instruments`).
         #[serde(skip_serializing_if = "Option::is_none")]
         instruments: Option<Vec<u32>>,
+        /// Request Black-76 option Greeks on `mark` (`instruments`/`all`) or `collateral` /
+        /// `accountSnapshot` (`account`) frames. Omitted on the wire when `false`.
+        #[serde(default, skip_serializing_if = "is_false")]
+        greeks: bool,
     },
     /// Unsubscribe from a market data scope.
     Unsubscribe {
@@ -578,6 +585,162 @@ pub struct WsPositionModeRejected {
     pub reason: PositionModeRejectReason,
 }
 
+/// Predicted funding rate details attached to a perpetual WebSocket `mark` frame.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub struct WsPredictedFunding {
+    /// Predicted funding rate as an exact decimal string.
+    pub rate: String,
+    /// Premium component as an exact decimal string.
+    pub premium: String,
+    /// Interest component as an exact decimal string.
+    pub interest: String,
+    /// Logical timestamp of the next funding settlement in nanoseconds.
+    #[serde(
+        serialize_with = "str_num::serialize_u64",
+        deserialize_with = "str_num::deserialize_u64"
+    )]
+    pub next_funding_t: u64,
+}
+
+/// Typed view of a server WebSocket `mark` frame ([`ServerMessage::Mark`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub struct WsMark {
+    /// Market data feed sequence number (`feedSeq`).
+    #[serde(default, with = "str_num::opt_u64_serde")]
+    pub feed_seq: Option<u64>,
+    /// Logical release timestamp in nanoseconds (`releaseT`).
+    #[serde(default, with = "str_num::opt_u64_serde")]
+    pub release_t: Option<u64>,
+    /// Numeric instrument identifier.
+    pub instrument: u32,
+    /// Per-instrument sequence number (`instSeq`).
+    #[serde(
+        serialize_with = "str_num::serialize_u64",
+        deserialize_with = "str_num::deserialize_u64"
+    )]
+    pub inst_seq: u64,
+    /// Logical event timestamp in nanoseconds (`eventT`).
+    #[serde(default, with = "str_num::opt_u64_serde")]
+    pub event_t: Option<u64>,
+    /// Mark price as an exact decimal string.
+    pub value: String,
+    /// Open interest in lots (`None` for spot).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_interest: Option<Lots>,
+    /// Optional predicted funding rate (perpetuals only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub predicted_funding: Option<WsPredictedFunding>,
+    /// Optional Black-76 option Greeks per unit of the underlying (options only,
+    /// when subscribed with `greeks: true`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub greeks: Option<MarkGreeks>,
+}
+
+/// Per-instrument margin contribution on a WebSocket `collateral` frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub struct WsInstrumentMargin {
+    /// Numeric instrument identifier.
+    pub instrument: u32,
+    /// Initial margin contribution in cash quanta.
+    pub im: CashQuanta,
+    /// Maintenance margin contribution in cash quanta.
+    pub mm: CashQuanta,
+}
+
+/// Typed view of a server WebSocket `collateral` frame ([`ServerMessage::Collateral`])
+/// or the embedded `collateral` object in [`WsAccountSnapshot`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub struct WsCollateral {
+    /// Collateral view sequence number.
+    #[serde(
+        serialize_with = "str_num::serialize_u64",
+        deserialize_with = "str_num::deserialize_u64"
+    )]
+    pub seq: u64,
+    /// Logical timestamp in nanoseconds.
+    #[serde(
+        serialize_with = "str_num::serialize_u64",
+        deserialize_with = "str_num::deserialize_u64"
+    )]
+    pub t: u64,
+    /// USDC cash balance in cash quanta.
+    pub cash: CashQuanta,
+    /// Base asset balance in `xyzQuantum` units.
+    #[serde(
+        serialize_with = "str_num::serialize_i128",
+        deserialize_with = "str_num::deserialize_i128"
+    )]
+    pub xyz: i128,
+    /// Account equity at marks in cash quanta.
+    pub equity: CashQuanta,
+    /// Collateral after haircuts in cash quanta.
+    pub collateral: CashQuanta,
+    /// Initial margin requirement in cash quanta.
+    pub im: CashQuanta,
+    /// Maintenance margin requirement in cash quanta.
+    pub mm: CashQuanta,
+    /// Optional per-instrument margin breakdown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub margins: Option<Vec<WsInstrumentMargin>>,
+    /// Optional open position rows (each option row carries `greeks` when subscribed with `greeks: true`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub positions: Option<Vec<PositionView>>,
+    /// Optional cumulative realised PnL, fees, and funding from closed positions in the current run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub closed: Option<ClosedTotals>,
+    /// Optional portfolio-level Greeks summed per underlying (present when subscribed with `greeks: true`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub greeks: Option<Vec<UnderlyingGreeks>>,
+}
+
+/// Typed view of a server WebSocket `accountSnapshot` frame ([`ServerMessage::AccountSnapshot`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub struct WsAccountSnapshot {
+    /// Request identifier echoed from the `subscribe` frame.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u32>,
+    /// Snapshot sequence number.
+    #[serde(default, with = "str_num::opt_u64_serde")]
+    pub seq: Option<u64>,
+    /// Snapshot logical timestamp in nanoseconds.
+    #[serde(default, with = "str_num::opt_u64_serde")]
+    pub t: Option<u64>,
+    /// Open orders in the account snapshot.
+    #[serde(default)]
+    pub orders: Vec<Value>,
+    /// Open positions in the account snapshot.
+    #[serde(default)]
+    pub positions: Vec<Value>,
+    /// Open conditional triggers in the account snapshot.
+    #[serde(default)]
+    pub triggers: Vec<Value>,
+    /// Optional collateral snapshot (carries position and portfolio Greeks when subscribed with `greeks: true`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collateral: Option<WsCollateral>,
+    /// Optional liquidation status.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub liquidation: Option<Liquidation>,
+    /// Optional equity history points.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub equity_history: Option<Vec<EquityPoint>>,
+    /// Optional expiry-settled rows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settled: Option<Vec<SettledRow>>,
+    /// Optional active account position mode (`oneWay` or `hedge`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position_mode: Option<PositionMode>,
+}
+
 impl ServerMessage {
     /// Parses a [`ServerMessage::Error`] payload into a typed [`WsErrorFrame`].
     ///
@@ -621,6 +784,51 @@ impl ServerMessage {
     pub fn as_position_mode_rejected(&self) -> Option<Result<WsPositionModeRejected>> {
         match self {
             Self::PositionModeRejected(val) => {
+                Some(serde_json::from_value(val.clone()).map_err(Error::from))
+            }
+            _ => None,
+        }
+    }
+
+    /// Parses a [`ServerMessage::Mark`] payload into a typed [`WsMark`].
+    ///
+    /// Returns `None` if `self` is not [`ServerMessage::Mark`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Json`] if the payload does not match [`WsMark`].
+    pub fn as_mark(&self) -> Option<Result<WsMark>> {
+        match self {
+            Self::Mark(val) => Some(serde_json::from_value(val.clone()).map_err(Error::from)),
+            _ => None,
+        }
+    }
+
+    /// Parses a [`ServerMessage::Collateral`] payload into a typed [`WsCollateral`].
+    ///
+    /// Returns `None` if `self` is not [`ServerMessage::Collateral`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Json`] if the payload does not match [`WsCollateral`].
+    pub fn as_collateral(&self) -> Option<Result<WsCollateral>> {
+        match self {
+            Self::Collateral(val) => Some(serde_json::from_value(val.clone()).map_err(Error::from)),
+            _ => None,
+        }
+    }
+
+    /// Parses a [`ServerMessage::AccountSnapshot`] payload into a typed
+    /// [`WsAccountSnapshot`].
+    ///
+    /// Returns `None` if `self` is not [`ServerMessage::AccountSnapshot`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Json`] if the payload does not match [`WsAccountSnapshot`].
+    pub fn as_account_snapshot(&self) -> Option<Result<WsAccountSnapshot>> {
+        match self {
+            Self::AccountSnapshot(val) => {
                 Some(serde_json::from_value(val.clone()).map_err(Error::from))
             }
             _ => None,
@@ -1134,7 +1342,12 @@ impl WsClient {
         Ok(())
     }
 
-    /// Subscribes to a market data or account scope.
+    /// Subscribes to a market data or account scope (without option Greeks).
+    ///
+    /// Does not include `"greeks"` on the wire for backward compatibility with
+    /// pre-1.2.80 servers. Use [`Self::subscribe_with_greeks`] to opt in to
+    /// Black-76 option Greeks on `mark` (`instruments`/`all`) or `collateral` /
+    /// `accountSnapshot` (`account`) frames.
     ///
     /// # Errors
     ///
@@ -1150,6 +1363,31 @@ impl WsClient {
         scope: WsScope,
         instruments: Option<Vec<u32>>,
     ) -> Result<()> {
+        self.subscribe_with_greeks(id, scope, instruments, false)
+            .await
+    }
+
+    /// Subscribes to a market data or account scope with an explicit `greeks` flag.
+    ///
+    /// When `greeks` is `true`, serializes `"greeks": true` so the server includes
+    /// Black-76 option Greeks on `mark` frames (`WsScope::Instruments` / `WsScope::All`)
+    /// or on `collateral` and `accountSnapshot` frames (`WsScope::Account`).
+    /// When `greeks` is `false`, `"greeks"` is omitted from the JSON frame.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidConfig`] if the serialized JSON frame exceeds
+    /// [`WS_MAX_MESSAGE_BYTES`] (`65,536` bytes), without writing to the socket
+    /// or closing the connection. Also returns [`Error::SlowConsumer`],
+    /// [`Error::HeartbeatTimeout`], [`Error::ConnectionClosed`],
+    /// [`Error::Json`], or [`Error::WebSocket`].
+    pub async fn subscribe_with_greeks(
+        &mut self,
+        id: u32,
+        scope: WsScope,
+        instruments: Option<Vec<u32>>,
+        greeks: bool,
+    ) -> Result<()> {
         let inst = if scope == WsScope::Instruments {
             instruments
         } else {
@@ -1159,6 +1397,7 @@ impl WsClient {
             id,
             scope,
             instruments: inst,
+            greeks,
         })
         .await
     }
@@ -1464,11 +1703,13 @@ mod tests {
             id: 7,
             scope: WsScope::All,
             instruments: None,
+            greeks: false,
         })
         .unwrap();
         assert_eq!(sub["type"], "subscribe");
         assert_eq!(sub["scope"], "all");
         assert!(sub.get("instruments").is_none());
+        assert!(sub.get("greeks").is_none());
 
         let new_ord = serde_json::to_value(&ClientMessage::NewOrder {
             req_id: 1,
@@ -2386,6 +2627,7 @@ mod tests {
             id,
             scope: WsScope::Instruments,
             instruments: Some(Vec::new()),
+            greeks: false,
         })
         .unwrap()
         .len();
@@ -2405,6 +2647,7 @@ mod tests {
             id,
             scope: WsScope::Instruments,
             instruments: Some(instruments.clone()),
+            greeks: false,
         })
         .unwrap();
         assert_eq!(serialized.len(), target_bytes);
@@ -2531,5 +2774,332 @@ mod tests {
 
         client.close().await.unwrap();
         server.await.unwrap();
+    }
+
+    #[test]
+    fn golden_ws_subscribe_greeks_encoding() {
+        // Default subscribe omits `greeks` completely (matches `subscribe_account` vector).
+        let sub_default = serde_json::to_value(&ClientMessage::Subscribe {
+            id: 2,
+            scope: WsScope::Account,
+            instruments: None,
+            greeks: false,
+        })
+        .unwrap();
+        assert_eq!(
+            sub_default,
+            serde_json::json!({
+                "type": "subscribe",
+                "id": 2,
+                "scope": "account"
+            })
+        );
+        assert!(sub_default.get("greeks").is_none());
+
+        // `subscribe_account_greeks` golden vector.
+        let sub_account_greeks = serde_json::to_value(&ClientMessage::Subscribe {
+            id: 2,
+            scope: WsScope::Account,
+            instruments: None,
+            greeks: true,
+        })
+        .unwrap();
+        assert_eq!(
+            sub_account_greeks,
+            serde_json::json!({
+                "type": "subscribe",
+                "id": 2,
+                "scope": "account",
+                "greeks": true
+            })
+        );
+
+        // Market data subscribe with `greeks: true` (`all` and `instruments`).
+        let sub_all_greeks = serde_json::to_value(&ClientMessage::Subscribe {
+            id: 3,
+            scope: WsScope::All,
+            instruments: None,
+            greeks: true,
+        })
+        .unwrap();
+        assert_eq!(
+            sub_all_greeks,
+            serde_json::json!({
+                "type": "subscribe",
+                "id": 3,
+                "scope": "all",
+                "greeks": true
+            })
+        );
+
+        let sub_inst_greeks = serde_json::to_value(&ClientMessage::Subscribe {
+            id: 4,
+            scope: WsScope::Instruments,
+            instruments: Some(vec![42]),
+            greeks: true,
+        })
+        .unwrap();
+        assert_eq!(
+            sub_inst_greeks,
+            serde_json::json!({
+                "type": "subscribe",
+                "id": 4,
+                "scope": "instruments",
+                "instruments": [42],
+                "greeks": true
+            })
+        );
+    }
+
+    #[test]
+    fn golden_ws_mark_and_collateral_greeks_decoding() {
+        // Golden vector: `mark_with_greeks`
+        let mark_with_greeks_raw = r#"{
+            "feedSeq": "10",
+            "releaseT": "10000",
+            "type": "mark",
+            "instrument": 42,
+            "instSeq": "10",
+            "eventT": "8",
+            "value": "15.96",
+            "openInterest": "7",
+            "greeks": {
+                "forward": "100",
+                "iv": "0.80000000001",
+                "delta": "0.579259709439",
+                "gamma": "0.009776067349",
+                "vega": "0.195521346988",
+                "theta": "-0.085707987721"
+            }
+        }"#;
+        let msg = serde_json::from_str::<ServerMessage>(mark_with_greeks_raw).unwrap();
+        let mark = msg.as_mark().unwrap().unwrap();
+        assert_eq!(mark.feed_seq, Some(10));
+        assert_eq!(mark.release_t, Some(10_000));
+        assert_eq!(mark.instrument, 42);
+        assert_eq!(mark.inst_seq, 10);
+        assert_eq!(mark.event_t, Some(8));
+        assert_eq!(mark.value, "15.96");
+        assert_eq!(mark.open_interest, Some(Lots(7)));
+        let g = mark.greeks.as_ref().unwrap();
+        assert_eq!(g.forward, "100");
+        assert_eq!(g.iv.as_deref(), Some("0.80000000001"));
+        assert_eq!(g.delta, "0.579259709439");
+        assert_eq!(g.gamma, "0.009776067349");
+        assert_eq!(g.vega, "0.195521346988");
+        assert_eq!(g.theta, "-0.085707987721");
+
+        // Golden vector: `mark_with_intrinsic_greeks` (`iv` absent)
+        let mark_intrinsic_raw = r#"{
+            "feedSeq": "10",
+            "releaseT": "10000",
+            "type": "mark",
+            "instrument": 42,
+            "instSeq": "10",
+            "eventT": "8",
+            "value": "0",
+            "openInterest": "7",
+            "greeks": {
+                "forward": "100",
+                "delta": "0",
+                "gamma": "0",
+                "vega": "0",
+                "theta": "0"
+            }
+        }"#;
+        let msg_intrinsic = serde_json::from_str::<ServerMessage>(mark_intrinsic_raw).unwrap();
+        let mark_intrinsic = msg_intrinsic.as_mark().unwrap().unwrap();
+        let gi = mark_intrinsic.greeks.as_ref().unwrap();
+        assert_eq!(gi.forward, "100");
+        assert_eq!(gi.iv, None);
+        assert_eq!(gi.delta, "0");
+        assert_eq!(gi.gamma, "0");
+        assert_eq!(gi.vega, "0");
+        assert_eq!(gi.theta, "0");
+
+        // Mark without `greeks`
+        let mark_plain_raw = r#"{
+            "feedSeq": "10",
+            "releaseT": "10000",
+            "type": "mark",
+            "instrument": 42,
+            "instSeq": "10",
+            "eventT": "8",
+            "value": "1500.123400"
+        }"#;
+        let mark_plain = serde_json::from_str::<ServerMessage>(mark_plain_raw)
+            .unwrap()
+            .as_mark()
+            .unwrap()
+            .unwrap();
+        assert_eq!(mark_plain.greeks, None);
+        assert_eq!(mark_plain.open_interest, None);
+
+        // Golden vector: `collateral_with_greeks`
+        let collateral_with_greeks_raw = r#"{
+            "type": "collateral",
+            "seq": "130",
+            "t": "1806048000000000000",
+            "cash": "1000000",
+            "xyz": "0",
+            "equity": "1000500",
+            "collateral": "1000500",
+            "im": "0",
+            "mm": "0",
+            "positions": [
+                {
+                    "positionId": "9",
+                    "instrument": 9,
+                    "lots": "30",
+                    "basis": "45000000",
+                    "entryPrice": "15",
+                    "mark": "15.96",
+                    "upnl": "2880000",
+                    "realised": "0",
+                    "fees": "3000",
+                    "funding": "0",
+                    "greeks": {
+                        "forward": "100",
+                        "iv": "0.8",
+                        "unit": {
+                            "delta": "0.579259709439",
+                            "gamma": "0.009776067349",
+                            "vega": "0.195521346988",
+                            "theta": "-0.085707987721"
+                        },
+                        "position": {
+                            "delta": "1.737779128317",
+                            "gamma": "0.029328202047",
+                            "vega": "0.586564040964",
+                            "theta": "-0.257123963163"
+                        }
+                    }
+                }
+            ],
+            "closed": {
+                "realised": "0",
+                "fees": "0",
+                "funding": "0"
+            },
+            "greeks": [
+                {
+                    "underlying": "XYZ",
+                    "delta": "1.737779128317",
+                    "gamma": "0.029328202047",
+                    "vega": "0.586564040964",
+                    "theta": "-0.257123963163"
+                }
+            ]
+        }"#;
+        let coll = serde_json::from_str::<ServerMessage>(collateral_with_greeks_raw)
+            .unwrap()
+            .as_collateral()
+            .unwrap()
+            .unwrap();
+        assert_eq!(coll.seq, 130);
+        assert_eq!(coll.cash, CashQuanta(1_000_000));
+        let positions = coll.positions.as_ref().unwrap();
+        assert_eq!(positions.len(), 1);
+        let pg = positions[0].greeks.as_ref().unwrap();
+        assert_eq!(pg.forward, "100");
+        assert_eq!(pg.iv.as_deref(), Some("0.8"));
+        assert_eq!(pg.unit.delta, "0.579259709439");
+        assert_eq!(pg.position.delta, "1.737779128317");
+        let underlyings = coll.greeks.as_ref().unwrap();
+        assert_eq!(underlyings.len(), 1);
+        assert_eq!(underlyings[0].underlying, "XYZ");
+        assert_eq!(underlyings[0].delta, "1.737779128317");
+        assert_eq!(underlyings[0].gamma, "0.029328202047");
+        assert_eq!(underlyings[0].vega, "0.586564040964");
+        assert_eq!(underlyings[0].theta, "-0.257123963163");
+
+        // `accountSnapshot` containing `collateral` with `greeks`
+        let snap_raw = serde_json::json!({
+            "type": "accountSnapshot",
+            "id": 2,
+            "seq": "130",
+            "t": "1806048000000000000",
+            "orders": [],
+            "positions": [],
+            "collateral": serde_json::from_str::<Value>(collateral_with_greeks_raw).unwrap(),
+            "liquidation": null
+        })
+        .to_string();
+        let snap = serde_json::from_str::<ServerMessage>(&snap_raw)
+            .unwrap()
+            .as_account_snapshot()
+            .unwrap()
+            .unwrap();
+        assert_eq!(snap.id, Some(2));
+        let snap_coll = snap.collateral.as_ref().unwrap();
+        assert_eq!(snap_coll.greeks.as_ref().unwrap().len(), 1);
+        assert_eq!(
+            snap_coll.positions.as_ref().unwrap()[0]
+                .greeks
+                .as_ref()
+                .unwrap()
+                .position
+                .theta,
+            "-0.257123963163"
+        );
+    }
+
+    #[tokio::test]
+    async fn ws_subscribe_with_greeks_wire_frames() {
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::accept_async;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(sock).await.unwrap();
+            let _hello = ws.next().await.unwrap().unwrap();
+            ws.send(Message::Text(
+                r#"{"type":"welcome","protocol":1,"feed":1}"#.into(),
+            ))
+            .await
+            .unwrap();
+
+            let mut received = Vec::new();
+            for _ in 0..3 {
+                let Message::Text(txt) = ws.next().await.unwrap().unwrap() else {
+                    panic!("expected text frame");
+                };
+                received.push(serde_json::from_str::<Value>(txt.as_str()).unwrap());
+            }
+            ws.close(None).await.ok();
+            received
+        });
+
+        let mut client = WsClient::connect(&format!("ws://{addr}/ws"), "tok.test")
+            .await
+            .unwrap();
+        client.subscribe(1, WsScope::Account, None).await.unwrap();
+        client
+            .subscribe_with_greeks(2, WsScope::Account, None, true)
+            .await
+            .unwrap();
+        client
+            .subscribe_with_greeks(3, WsScope::All, None, true)
+            .await
+            .unwrap();
+        client.close().await.unwrap();
+
+        let frames = server.await.unwrap();
+        assert_eq!(frames.len(), 3);
+        assert_eq!(
+            frames[0],
+            serde_json::json!({"type": "subscribe", "id": 1, "scope": "account"})
+        );
+        assert_eq!(
+            frames[1],
+            serde_json::json!({"type": "subscribe", "id": 2, "scope": "account", "greeks": true})
+        );
+        assert_eq!(
+            frames[2],
+            serde_json::json!({"type": "subscribe", "id": 3, "scope": "all", "greeks": true})
+        );
     }
 }

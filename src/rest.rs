@@ -40,6 +40,25 @@ pub struct AuthConfig {
     pub sbe_oe_endpoint: String,
 }
 
+/// Arbitrage package counts for the current run returned by `GET /api/v1/status`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub struct ArbitragePackages {
+    /// Packages started by the market's arbitrageurs since the run began.
+    #[serde(
+        serialize_with = "str_num::serialize_u64",
+        deserialize_with = "str_num::deserialize_u64"
+    )]
+    pub started: u64,
+    /// Of those packages, how many had a fill on every leg.
+    #[serde(
+        serialize_with = "str_num::serialize_u64",
+        deserialize_with = "str_num::deserialize_u64"
+    )]
+    pub executed: u64,
+}
+
 /// Response from `GET /api/v1/status`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -87,6 +106,9 @@ pub struct StatusAnswer {
     /// Optional waiting-on detail.
     #[serde(default)]
     pub waiting_on: Option<Value>,
+    /// Optional arbitrageur package counts for this run (returned by Xynthex `1.2.80+`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub arbitrage: Option<ArbitragePackages>,
     /// Optional history writer status object.
     #[serde(default)]
     pub history: Option<Value>,
@@ -368,6 +390,30 @@ pub struct ReferenceAnswer {
     pub release_t: u64,
 }
 
+/// An option's Black-76 Greeks per unit of the underlying at its mark.
+///
+/// Returned on REST `GET /api/v1/marks?includeGreeks=true` and WebSocket `mark`
+/// frames when subscribed with `greeks: true`. With no volatility that prices
+/// the mark, the values are the intrinsic limit and `iv` is `None`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub struct MarkGreeks {
+    /// Forward price used (`OptionForward` of the expiry at the mark) as an exact decimal string.
+    pub forward: String,
+    /// Implied volatility fraction (`0.8` is 80%); absent for the intrinsic limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iv: Option<String>,
+    /// Delta (`dV/dF`) in units of the underlying.
+    pub delta: String,
+    /// Gamma (`d2V/dF2`) in units of the underlying per USDC of forward.
+    pub gamma: String,
+    /// Vega (`dV/dsigma`) in USDC per volatility point (`0.01`).
+    pub vega: String,
+    /// Theta in USDC per day (`1/365` year).
+    pub theta: String,
+}
+
 /// Mark price entry returned by `GET /api/v1/marks`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -392,6 +438,9 @@ pub struct MarkEntry {
     /// Optional instrument trading status.
     #[serde(default)]
     pub status: Option<InstrumentStatus>,
+    /// Optional Black-76 Greeks per unit of the underlying at this mark (options only, when `includeGreeks=true`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub greeks: Option<MarkGreeks>,
 }
 
 /// Response from `GET /api/v1/marks`.
@@ -1166,7 +1215,8 @@ pub struct PositionView {
     /// Maintenance margin requirement in cash quanta (REST M2 rows only; omitted on WS rows).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mm: Option<CashQuanta>,
-    /// Option position Greeks (present only on REST when `includeGreeks=true`).
+    /// Option position Greeks (present on REST when `includeGreeks=true`, and on
+    /// WebSocket `collateral` / `accountSnapshot` frames when subscribed with `greeks: true`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub greeks: Option<PositionGreeks>,
 }
@@ -1489,11 +1539,32 @@ impl RestClient {
 
     /// Fetches `GET /api/v1/marks` (authenticated).
     ///
+    /// Does not request option Greeks; use [`Self::marks_with_greeks`] to pass
+    /// `includeGreeks=true`.
+    ///
     /// # Errors
     ///
     /// Returns [`Error::Http`], [`Error::Api`], or [`Error::Json`].
     pub async fn marks(&self) -> Result<MarksAnswer> {
-        self.get_json("/api/v1/marks", &[]).await
+        self.marks_with_greeks(false).await
+    }
+
+    /// Fetches `GET /api/v1/marks` with optional `includeGreeks=true` (authenticated).
+    ///
+    /// When `include_greeks` is `true`, sends `?includeGreeks=true` so each option
+    /// row carries [`MarkEntry::greeks`] (and non-options leave it `None`). When
+    /// `false`, omits the query parameter for backward compatibility with pre-1.2.80
+    /// servers.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Http`], [`Error::Api`], or [`Error::Json`].
+    pub async fn marks_with_greeks(&self, include_greeks: bool) -> Result<MarksAnswer> {
+        let mut params = Vec::new();
+        if include_greeks {
+            params.push(("includeGreeks", "true".to_owned()));
+        }
+        self.get_json("/api/v1/marks", &params).await
     }
 
     /// Fetches `GET /api/v1/funding/{id}` (authenticated).
@@ -2960,5 +3031,119 @@ mod tests {
         let pos: PositionView = serde_json::from_str(pos_json).unwrap();
         assert_eq!(pos.position_id, "1:short");
         assert_eq!(pos.position_side, Some(PositionSide::Short));
+    }
+
+    #[tokio::test]
+    async fn rest_marks_with_greeks_and_status_arbitrage() {
+        let status_body = r#"{
+            "runId": "run-1280",
+            "phase": "live",
+            "sealed": false,
+            "k": "1",
+            "t": "1806048000000000000",
+            "arbitrage": {
+                "started": "42",
+                "executed": "39"
+            }
+        }"#;
+        let marks_body = r#"{
+            "marks": [
+                {
+                    "instrument": 1,
+                    "instSeq": "10",
+                    "value": "100.00",
+                    "openInterest": "50",
+                    "status": "Active"
+                },
+                {
+                    "instrument": 42,
+                    "instSeq": "11",
+                    "value": "15.96",
+                    "openInterest": "7",
+                    "status": "Active",
+                    "greeks": {
+                        "forward": "100",
+                        "iv": "0.80000000001",
+                        "delta": "0.579259709439",
+                        "gamma": "0.009776067349",
+                        "vega": "0.195521346988",
+                        "theta": "-0.085707987721"
+                    }
+                },
+                {
+                    "instrument": 43,
+                    "instSeq": "12",
+                    "value": "0",
+                    "openInterest": "7",
+                    "status": "Active",
+                    "greeks": {
+                        "forward": "100",
+                        "delta": "0",
+                        "gamma": "0",
+                        "vega": "0",
+                        "theta": "0"
+                    }
+                }
+            ],
+            "feedSeq": "99",
+            "releaseT": "10000"
+        }"#;
+
+        let (base, handle) = spawn_mock_http("200 OK", status_body).await;
+        let client = RestClient::new(base, Some("tok")).unwrap();
+        let status = client.status().await.unwrap();
+        let req0 = handle.await.unwrap();
+        assert!(req0.starts_with("GET /api/v1/status HTTP/1.1"));
+        assert_eq!(status.run_id, "run-1280");
+        assert_eq!(
+            status.arbitrage,
+            Some(ArbitragePackages {
+                started: 42,
+                executed: 39,
+            })
+        );
+
+        let (base, handle) = spawn_mock_http("200 OK", marks_body).await;
+        let client = RestClient::new(base, Some("tok")).unwrap();
+        let marks_default = client.marks().await.unwrap();
+        let req1 = handle.await.unwrap();
+        assert!(req1.starts_with("GET /api/v1/marks HTTP/1.1"));
+        assert_eq!(marks_default.marks.len(), 3);
+        assert!(marks_default.marks[0].greeks.is_none());
+
+        let (base, handle) = spawn_mock_http("200 OK", marks_body).await;
+        let client = RestClient::new(base, Some("tok")).unwrap();
+        let marks_false = client.marks_with_greeks(false).await.unwrap();
+        let req2 = handle.await.unwrap();
+        assert!(req2.starts_with("GET /api/v1/marks HTTP/1.1"));
+        assert_eq!(marks_false.marks.len(), 3);
+
+        let (base, handle) = spawn_mock_http("200 OK", marks_body).await;
+        let client = RestClient::new(base, Some("tok")).unwrap();
+        let marks_true = client.marks_with_greeks(true).await.unwrap();
+        let req3 = handle.await.unwrap();
+        assert!(req3.starts_with("GET /api/v1/marks?includeGreeks=true HTTP/1.1"));
+        assert_eq!(marks_true.marks.len(), 3);
+        assert!(marks_true.marks[0].greeks.is_none());
+        let g42 = marks_true.marks[1].greeks.as_ref().unwrap();
+        assert_eq!(g42.forward, "100");
+        assert_eq!(g42.iv.as_deref(), Some("0.80000000001"));
+        assert_eq!(g42.delta, "0.579259709439");
+        assert_eq!(g42.gamma, "0.009776067349");
+        assert_eq!(g42.vega, "0.195521346988");
+        assert_eq!(g42.theta, "-0.085707987721");
+
+        let g43 = marks_true.marks[2].greeks.as_ref().unwrap();
+        assert_eq!(g43.forward, "100");
+        assert_eq!(g43.iv, None);
+        assert_eq!(g43.delta, "0");
+        assert_eq!(g43.gamma, "0");
+        assert_eq!(g43.vega, "0");
+        assert_eq!(g43.theta, "0");
+
+        // Pre-1.2.80 status without `arbitrage` still decodes cleanly.
+        let legacy_status: StatusAnswer =
+            serde_json::from_str(r#"{"runId":"r0","phase":"live","sealed":false}"#).unwrap();
+        assert_eq!(legacy_status.arbitrage, None);
     }
 }
