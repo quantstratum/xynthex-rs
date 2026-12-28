@@ -49,4 +49,4 @@ pub use types::{
     MassCancelScope, MassCancelSide, PositionMode, PositionModeRejectReason, PositionSide,
     ReasonCode, SignedLots, Ticks, TriggerReject,
 };
-pub use ws::{DEFAULT_WS_MAX_QUEUE, WsCloseInfo};
+pub use ws::{DEFAULT_WS_MAX_QUEUE, WS_MAX_MESSAGE_BYTES, WsCloseInfo};

@@ -80,7 +80,7 @@ flowchart LR
 | `xynthex_rs::types` (`src/types.rs`) | Exact fixed-point units, unified S1 `ReasonCode` (`0..=34`), `CancelReason`, `ExecInst`, mass-cancel enums, serde string-integer helpers, and TLS connector | `#![forbid(unsafe_code)]` |
 | `xynthex_rs::error` (`src/error.rs`) | Typed `#[non_exhaustive]` `Error` enum (`thiserror`) and `Result<T>` alias | `#![forbid(unsafe_code)]` |
 | `xynthex_rs::rest` (`src/rest.rs`) | Async `RestClient` and typed request/response models for `/auth/config` and `/api/v1/*` (market data, account, positions, Greeks, orders, mass cancel, triggers, fills, session) | `#![forbid(unsafe_code)]` |
-| `xynthex_rs::ws` (`src/ws.rs`) | Async `WsClient`, `WsCloseInfo`, `WsScope`, `NewOrderRequest`, `ClientMessage`, `ServerMessage`, and `PlaceTriggerParams` | `#![forbid(unsafe_code)]` |
+| `xynthex_rs::ws` (`src/ws.rs`) | Async `WsClient`, `WS_MAX_MESSAGE_BYTES`, `WsCloseInfo`, `WsScope`, `NewOrderRequest`, `ClientMessage`, `ServerMessage`, and `PlaceTriggerParams` | `#![forbid(unsafe_code)]` |
 | `xynthex_rs::fix` (`src/fix.rs`) | Async `FixClient`, `FixMessage`, `FixMsgType`, SOH framing, `BodyLength` and `CheckSum` validation | `#![forbid(unsafe_code)]` |
 | `xynthex_rs::sbe::codec` (`src/sbe/codec.rs`) | 6-byte BE SOFH (`0xEB50`), 4-byte LE MD framing, 8-byte SBE header (`SCHEMA_VERSION_APP = 5`), and bounds-checked readers/writers | `#![forbid(unsafe_code)]` |
 | `xynthex_rs::sbe::fixp` (`src/sbe/fixp.rs`) | All 17 FIXP session templates (`schemaId = 2748`, `version = 0`) and `FlowType` | `#![forbid(unsafe_code)]` |
@@ -95,10 +95,10 @@ A public Xynthex venue is hosted at **[https://xynthex.quantstratum.com](https:/
 |---|---|---|---|---|
 | **Gateway Discovery** | `https://xynthex.quantstratum.com/auth/config` | HTTPS JSON | Public (no auth) | Standard HTTP |
 | **REST API** | `https://xynthex.quantstratum.com/api/v1/*` | HTTPS (rustls), JSON | `Authorization: Bearer <token>` | Standard HTTP |
-| **WebSocket** | `wss://xynthex.quantstratum.com/ws` | WSS (rustls), UTF-8 JSON | `token` in `hello` frame (within 5s) | WS message |
+| **WebSocket** | `wss://xynthex.quantstratum.com/ws` | WSS (rustls), UTF-8 JSON | `token` in `hello` frame (within 5s) | `65,536` bytes (`WS_MAX_MESSAGE_BYTES`) |
 | **FIX 4.4 Order Entry** | `xynthex.quantstratum.com:9878` | FIX 4.4 SOH over TLS | `SenderCompID=ACC<id>`, `Username(553)`, `Password(554)` | FIX frame |
-| **SBE Order Entry (FIXP)** | `xynthex.quantstratum.com:9879` | 6B BE SOFH (`0xEB50`) + FIXP (`2748` v0) + SBE (`22617` v4) over TLS | Embedded `Credentials (100)` in `Negotiate` & `Establish` | `4,096` bytes (`SOFH_MAX_FRAME`) |
-| **SBE Market Data** | `xynthex.quantstratum.com:9880` | 4B LE length prefix + SBE (`22617` v4) over TLS | `token` in `MdLogon (1)` | `65,536` bytes (`MD_MAX_FRAME`) |
+| **SBE Order Entry (FIXP)** | `xynthex.quantstratum.com:9879` | 6B BE SOFH (`0xEB50`) + FIXP (`2748` v0) + SBE (`22617` v5) over TLS | Embedded `Credentials (100)` in `Negotiate` & `Establish` | `4,096` bytes (`SOFH_MAX_FRAME`) |
+| **SBE Market Data** | `xynthex.quantstratum.com:9880` | 4B LE length prefix + SBE (`22617` v5) over TLS | `token` in `MdLogon (1)` | `65,536` bytes (`MD_MAX_FRAME`) |
 
 ## Exact Units & Wire Numeric Model
 
@@ -359,6 +359,8 @@ In the opposite direction, if a silent network cut stops data from arriving from
 The queue of unread incoming messages is bounded to `DEFAULT_WS_MAX_QUEUE` (`4096`) messages by default, and can be configured with `WsClient::connect_with_max_queue(url, token, max_queue)`. If the application reads more slowly than messages arrive and a new message arrives while the queue is full, `WsClient` clears the unread queue, closes the WebSocket connection, and returns `Error::SlowConsumer { limit, .. }` on the next `next_message()` call and on every subsequent send. An application that reads continuously with `next_message()` will never hit this limit.
 
 When `next_message()` or a send returns `Error::ConnectionClosed`, call `ws.close_reason()` to inspect the `Option<WsCloseInfo>` (`code` and `reason`) sent by the server in its WebSocket `Close` frame (or `None` if the peer closed without a code/reason or dropped TCP without sending a `Close` frame). Do not reconnect automatically after close code `4003` (for example `NotAuthorized:revoked` or `NotAuthorized:expired`): that code indicates the token or API key is no longer valid, so reconnecting with the same credentials will fail.
+
+Outgoing WebSocket text frames are limited to `WS_MAX_MESSAGE_BYTES` (`65,536` bytes / 64 KiB) of serialized UTF-8 JSON. If a message exceeds this limit (for example a `subscribe` frame with a very large `instruments` list), `WsClient::send_message` returns `Error::InvalidConfig` locally before writing anything to the socket, leaving the connection open and usable for subsequent messages.
 
 ```rust,no_run
 use xynthex_rs::types::{
