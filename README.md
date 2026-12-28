@@ -3,7 +3,7 @@
 [![License](https://img.shields.io/badge/license-MIT-blue)](./LICENSE)
 [![Crates.io](https://img.shields.io/crates/v/xynthex-rs)](https://crates.io/crates/xynthex-rs)
 [![Release](https://img.shields.io/github/v/release/quantstratum/xynthex-rs)](https://github.com/quantstratum/xynthex-rs/releases)
-[![Xynthex Server](https://img.shields.io/badge/xynthex%20server-v1.2.76-purple)](https://github.com/quantstratum/xynthex/releases/tag/v1.2.76)
+[![Xynthex Server](https://img.shields.io/badge/xynthex%20server-v1.2.80-purple)](https://github.com/quantstratum/xynthex/releases/tag/v1.2.80)
 [![Rust](https://img.shields.io/badge/rust-1.100.1%2B-orange.svg)](./rust-toolchain.toml)
 [![Stars](https://img.shields.io/github/stars/quantstratum/xynthex-rs.svg)](https://github.com/quantstratum/xynthex-rs/stargazers)
 [![Issues](https://img.shields.io/github/issues/quantstratum/xynthex-rs.svg)](https://github.com/quantstratum/xynthex-rs/issues)
@@ -23,6 +23,7 @@ The target Xynthex server version is pinned in [`XYNTHEX_VERSION`](./XYNTHEX_VER
 
 | `xynthex-rs` | Xynthex Server | OpenAPI | SBE Schema | FIX 4.4 |
 |---|---|---|---|---|
+| `0.11.x` | `1.2.80` | `1.2.80` (25 trading + 11 auth paths + option Greeks on WS & `/marks` + `status.arbitrage`) | `22617` v5 / FIXP `2748` v0 | `FIX.4.4` + `77`/`q`/`r`/`20021` |
 | `0.10.x` | `1.2.76` | `1.2.76` (25 trading + 11 auth paths + hedge mode + composite trading) | `22617` v5 / FIXP `2748` v0 | `FIX.4.4` + `77`/`q`/`r`/`20021` |
 | `0.9.x` | `1.2.62` | `1.2.62` (24 trading + 11 auth paths + composite trading) | `22617` v4 / FIXP `2748` v0 | `FIX.4.4` + `q`/`r`/`20021` |
 | `0.8.x` | `1.2.62` | `1.2.62` (24 trading + 11 auth paths + composite trading) | `22617` v4 / FIXP `2748` v0 | `FIX.4.4` + `q`/`r`/`20021` |
@@ -38,8 +39,8 @@ The target Xynthex server version is pinned in [`XYNTHEX_VERSION`](./XYNTHEX_VER
 
 - **Complete Coverage of the Account API & All Five Xynthex TLS Gateways**:
   - **Account & API Keys (`AuthClient`, `bootstrap_guest`)**: Full programmatic coverage of `/auth/*` including temporary 24-hour guest sign-in (`POST /auth/guest`) with in-memory `xynthex_session` cookie management, account preferences (`PATCH /auth/account`), test-fund deposits (`POST /auth/deposit` with local `0..=10^15` quanta validation), scoped Ed25519 API key lifecycle (`GET`/`POST`/`DELETE /auth/api-keys` with `allow_self` protection and `capped` detection), short-lived web gateway tokens (`POST /auth/gateway-token`), and one-call `bootstrap_guest` setup.
-  - **REST API (`RestClient`)**: Public discovery (`/auth/config`, `/api/v1/status`, `/api/v1/openapi.json`), authenticated market data and account queries (current run `/api/v1/run`, paginated run history `/api/v1/runs` via `runs()`, instruments with `InstrumentsAnswer.run_id`, L2 books, trades, candles, index history, marks, funding, reference prices, account summary `/api/v1/account` with `ClosedTotals` (`collateral.closed`), `AccountAnswer.previous_run`, and `SettledRow.at_run_start`, paginated positions and Black-76 Greeks `/api/v1/positions` and `/api/v1/positions/{positionId}`, open triggers, fills with optional `adl` and `runId` filters via `fills(..., run_id)`, equity), and full REST order entry (by `instrument` ID or `NewOrderBody.symbol`), mass cancel, trigger management, and session lifecycle (`/api/v1/orders`, `/api/v1/client-orders/{clOrdId}`, `/api/v1/triggers`, `/api/v1/fills`, `/api/v1/session`).
-  - **WebSocket (`WsClient`)**: Full-duplex JSON streaming (`/ws`) for real-time L2 book snapshots and deltas, trades, reference data, account snapshots and `collateral`/`accountSnapshot` frames (including `ClosedTotals` in `collateral.closed`), order-entry sessions (including `openSession` `takeover` / `sessionClosed` `"takenOver"`), order lifecycle (including `postOnly`, `reduceOnly`, and `massCancel`), conditional triggers, and `acctSeq` execution report replay.
+  - **REST API (`RestClient`)**: Public discovery (`/auth/config`, `/api/v1/status` with `ArbitragePackages`, `/api/v1/openapi.json`), authenticated market data and account queries (current run `/api/v1/run`, paginated run history `/api/v1/runs` via `runs()`, instruments with `InstrumentsAnswer.run_id`, L2 books, trades, candles, index history, marks with optional Black-76 option Greeks via `marks_with_greeks(true)`, funding, reference prices, account summary `/api/v1/account` with `ClosedTotals` (`collateral.closed`), `AccountAnswer.previous_run`, and `SettledRow.at_run_start`, paginated positions and Black-76 Greeks `/api/v1/positions` and `/api/v1/positions/{positionId}`, open triggers, fills with optional `adl` and `runId` filters via `fills(..., run_id)`, equity), and full REST order entry (by `instrument` ID or `NewOrderBody.symbol`), mass cancel, trigger management, and session lifecycle (`/api/v1/orders`, `/api/v1/client-orders/{clOrdId}`, `/api/v1/triggers`, `/api/v1/fills`, `/api/v1/session`).
+  - **WebSocket (`WsClient`)**: Full-duplex JSON streaming (`/ws`) for real-time L2 book snapshots and deltas, trades, marks (with optional Black-76 `MarkGreeks` via `subscribe_with_greeks(..., true)` and typed `ServerMessage::as_mark`), reference data, account snapshots and `collateral`/`accountSnapshot` frames (including `ClosedTotals` in `collateral.closed`, optional per-position `PositionGreeks` and portfolio `UnderlyingGreeks` via `subscribe_with_greeks(..., true)` and typed `ServerMessage::as_collateral` / `ServerMessage::as_account_snapshot`), order-entry sessions (including `openSession` `takeover` / `sessionClosed` `"takenOver"`), order lifecycle (including `postOnly`, `reduceOnly`, and `massCancel`), conditional triggers, and `acctSeq` execution report replay.
   - **FIX 4.4 (`FixClient`)**: Pure-Rust SOH-delimited FIX 4.4 encoder/decoder and async TLS session client (`ACC<account_id>` to `XYNTHEX`) supporting `Logon` with `CancelOnDisconnect (20001)`, `SecurityListRequest`, `NewOrderSingle` (with `ExecInst (18)` post-only/reduce-only and `OcoGroup (20021)`), `OrderCancelReplaceRequest`, `OrderCancelRequest`, `OrderMassCancelRequest (q)` / `OrderMassCancelReport (r)`, `AccountReportRequest (U1)`, heartbeats, and `Logout`.
   - **SBE Market Data (`SbeMdClient`)**: Length-prefixed (`u32` LE) SBE 1.0 (`schemaId = 22617`, `version = 5`, templates `1..=24`) binary feed client over TLS for ultra-low-latency L2 books, trades, marks, funding, and reference snapshots.
   - **SBE Order Entry / FIXP (`SbeOeClient`)**: SOFH (`0xEB50`) + FIXP (`schemaId = 2748`, `version = 0`) + SBE 1.0 (`schemaId = 22617`, `version = 5`, templates `100..=130`) binary order-entry client with automated `Negotiate -> Establish` handshake, `NewOrder (101)` `execInst` flags (including hedge-mode leg bits), `PlaceTrigger (105)` `positionSide`, `MassCancel (107)` / `MassCancelReport (130)`, backward-compatible v4/v5 decoding, sequence heartbeats, and graceful `Terminate`.
@@ -596,6 +597,61 @@ xynthex-rs/
 ├── clippy.toml
 ├── rust-toolchain.toml
 └── LICENSE
+```
+
+## Option Greeks (Black-76)
+
+Xynthex `1.2.80` exposes undiscounted Black-76 option Greeks (exact decimal strings rounded half-to-even to 12 decimal places, with `iv: None` at the intrinsic limit) through three opt-in paths — all off by default for backward compatibility:
+
+1. **REST positions (`GET /api/v1/positions?includeGreeks=true` and `GET /api/v1/positions/{positionId}?includeGreeks=true`)**:
+   - Pass `include_greeks: Some(true)` in `PositionsQuery` (or `Some(true)` to `RestClient::position`) to receive `PositionView.greeks: Option<PositionGreeks>` (`forward`, optional `iv`, `unit`, and `position`) on each option row and portfolio totals `PositionsAnswer.greeks: Option<Vec<UnderlyingGreeks>>`.
+2. **REST marks (`GET /api/v1/marks?includeGreeks=true`)**:
+   - Call `RestClient::marks_with_greeks(true)` to pass `?includeGreeks=true` and decode `MarkEntry.greeks: Option<MarkGreeks>` (`forward`, optional `iv`, `delta`, `gamma`, `vega`, `theta`) on each option mark (`None` for non-options). `RestClient::marks()` omits the query parameter.
+3. **WebSocket `subscribe` with `greeks: true` (`WsClient::subscribe_with_greeks`)**:
+   - Market data (`WsScope::Instruments` or `WsScope::All`): call `ws.subscribe_with_greeks(id, WsScope::All, None, true)` so incoming `mark` frames carry `WsMark.greeks: Option<MarkGreeks>` (decode via `msg.as_mark()`).
+   - Account (`WsScope::Account`): call `ws.subscribe_with_greeks(id, WsScope::Account, None, true)` so incoming `collateral` and `accountSnapshot` frames carry `PositionView.greeks: Option<PositionGreeks>` on each option position and `WsCollateral.greeks: Option<Vec<UnderlyingGreeks>>` portfolio totals (decode via `msg.as_collateral()` / `msg.as_account_snapshot()`).
+   - Default `ws.subscribe(...)` (and `subscribe_with_greeks(..., false)`) omits `"greeks"` from the JSON frame completely.
+
+```rust,no_run
+use xynthex_rs::rest::{PositionsQuery, RestClient};
+use xynthex_rs::ws::{ServerMessage, WsClient, WsScope};
+
+async fn greeks_example(rest: &RestClient, ws: &mut WsClient) -> xynthex_rs::Result<()> {
+    // 1. REST positions with per-position and portfolio Greeks
+    let pos = rest
+        .positions(&PositionsQuery {
+            include_greeks: Some(true),
+            ..PositionsQuery::default()
+        })
+        .await?;
+    let _portfolio_greeks = &pos.greeks;
+
+    // 2. REST marks with per-unit MarkGreeks on options
+    let marks = rest.marks_with_greeks(true).await?;
+    for entry in &marks.marks {
+        if let Some(g) = &entry.greeks {
+            let _ = (&g.forward, &g.iv, &g.delta, &g.gamma, &g.vega, &g.theta);
+        }
+    }
+
+    // 3. WebSocket market-data & account subscriptions with greeks: true
+    ws.subscribe_with_greeks(1, WsScope::All, None, true).await?;
+    ws.subscribe_with_greeks(2, WsScope::Account, None, true).await?;
+    match ws.next_message().await? {
+        msg @ ServerMessage::Mark(_) => {
+            if let Some(Ok(mark)) = msg.as_mark() {
+                let _ = mark.greeks;
+            }
+        }
+        msg @ ServerMessage::Collateral(_) => {
+            if let Some(Ok(coll)) = msg.as_collateral() {
+                let _ = (&coll.positions, &coll.greeks);
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
 ```
 
 ## Hedge Mode

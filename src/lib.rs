@@ -27,7 +27,7 @@ pub mod types;
 pub mod ws;
 
 /// Target Xynthex server release that this client version is built and verified against.
-pub const XYNTHEX_SERVER_VERSION: &str = "1.2.76";
+pub const XYNTHEX_SERVER_VERSION: &str = "1.2.80";
 
 pub use auth::{
     AccountRole, ApiKeyList, ApiKeyRecord, AuthClient, CreateApiKeyBody, CreatedApiKey,
