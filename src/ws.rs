@@ -22,7 +22,8 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
 
 use crate::error::{Error, Result};
 use crate::rest::{
-    ClosedTotals, EquityPoint, Liquidation, MarkGreeks, PositionView, SettledRow, UnderlyingGreeks,
+    BookLevel, ClosedTotals, EquityPoint, Liquidation, MarkGreeks, OpenOrder, OpenOrderStatus,
+    PositionView, SettledRow, UnderlyingGreeks,
 };
 use crate::types::{
     CashQuanta, CodMode, Lots, OrderLookupBy, OrderType, PositionMode, PositionModeRejectReason,
@@ -96,6 +97,10 @@ const fn is_false(v: &bool) -> bool {
     !*v
 }
 
+const fn default_true() -> bool {
+    true
+}
+
 /// Subscription scope for WebSocket `subscribe` and `unsubscribe` frames.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -140,6 +145,10 @@ pub enum ClientMessage {
         /// `accountSnapshot` (`account`) frames. Omitted on the wire when `false`.
         #[serde(default, skip_serializing_if = "is_false")]
         greeks: bool,
+        /// Request per-level resting order queues on `bookSnapshot` and `bookDelta` frames
+        /// (`instruments` or `all` scope). Omitted on the wire when `false`.
+        #[serde(default, skip_serializing_if = "is_false")]
+        orders: bool,
     },
     /// Unsubscribe from a market data scope.
     Unsubscribe {
@@ -198,6 +207,9 @@ pub enum ClientMessage {
         /// Optional position leg in hedge mode (`long` or `short`; omitted when `None`).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         position_side: Option<PositionSide>,
+        /// Optional visible display quantity in lots for an iceberg order (omitted when `None`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        display_qty: Option<Lots>,
     },
     /// Cancel open orders (and optionally triggers) matching scope and side.
     MassCancel {
@@ -701,6 +713,152 @@ pub struct WsCollateral {
     pub greeks: Option<Vec<UnderlyingGreeks>>,
 }
 
+/// Typed view of a server WebSocket `bookSnapshot` or `bookDelta` frame.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub struct WsBookUpdate {
+    /// Market data feed sequence number (`feedSeq`).
+    #[serde(default, with = "str_num::opt_u64_serde")]
+    pub feed_seq: Option<u64>,
+    /// Logical release timestamp in nanoseconds (`releaseT`).
+    #[serde(default, with = "str_num::opt_u64_serde")]
+    pub release_t: Option<u64>,
+    /// Numeric instrument identifier.
+    pub instrument: u32,
+    /// Per-instrument sequence number (`instSeq`).
+    #[serde(
+        serialize_with = "str_num::serialize_u64",
+        deserialize_with = "str_num::deserialize_u64"
+    )]
+    pub inst_seq: u64,
+    /// Part index (`0`-based).
+    #[serde(default)]
+    pub part: u32,
+    /// Whether this is the final part of the snapshot or delta.
+    #[serde(default = "default_true")]
+    pub last_part: bool,
+    /// Price levels (each optionally carrying `orders` when subscribed with `orders: true`).
+    #[serde(default)]
+    pub levels: Vec<BookLevel>,
+}
+
+/// Typed view of a server WebSocket `orderAccepted` frame ([`ServerMessage::OrderAccepted`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub struct WsOrderAccepted {
+    /// Per-account monotonic sequence number (`acctSeq`).
+    #[serde(
+        serialize_with = "str_num::serialize_u64",
+        deserialize_with = "str_num::deserialize_u64"
+    )]
+    pub acct_seq: u64,
+    /// Core input sequence number (`seq`).
+    #[serde(
+        serialize_with = "str_num::serialize_u64",
+        deserialize_with = "str_num::deserialize_u64"
+    )]
+    pub seq: u64,
+    /// Output index within the core input (`index`).
+    pub index: u32,
+    /// Logical timestamp in nanoseconds (`t`).
+    #[serde(
+        serialize_with = "str_num::serialize_u64",
+        deserialize_with = "str_num::deserialize_u64"
+    )]
+    pub t: u64,
+    /// Owner session identifier.
+    pub session: u32,
+    /// Whether this report was replayed.
+    pub replayed: bool,
+    /// Exchange order identifier.
+    #[serde(
+        serialize_with = "str_num::serialize_u64",
+        deserialize_with = "str_num::deserialize_u64"
+    )]
+    pub order_id: u64,
+    /// Client order identifier within its session.
+    #[serde(
+        serialize_with = "str_num::serialize_u64",
+        deserialize_with = "str_num::deserialize_u64"
+    )]
+    pub cl_ord_id: u64,
+    /// Numeric instrument identifier.
+    pub instrument: u32,
+    /// Order side (`buy` or `sell`).
+    pub side: Side,
+    /// Cumulative filled quantity in lots.
+    pub cum_qty: Lots,
+    /// Cumulative filled cash in quanta.
+    pub cum_cash: CashQuanta,
+    /// Remaining open quantity in lots.
+    pub leaves: Lots,
+    /// Order status string (for example `"new"`).
+    pub status: String,
+    /// Originating request reference (`reqRef`).
+    #[serde(
+        serialize_with = "str_num::serialize_u64",
+        deserialize_with = "str_num::deserialize_u64"
+    )]
+    pub req_ref: u64,
+    /// Originating session identifier (`reqSession`).
+    pub req_session: u32,
+    /// Accepted limit price in ticks.
+    pub limit: Ticks,
+    /// Optional hedge-mode position leg (`long` or `short`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position_side: Option<PositionSide>,
+    /// Optional visible display quantity in lots for an iceberg order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_qty: Option<Lots>,
+}
+
+/// Typed view of a server WebSocket `openOrder` frame ([`ServerMessage::OpenOrder`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[non_exhaustive]
+pub struct WsOpenOrder {
+    /// Account snapshot sequence number (`seq`).
+    #[serde(default, with = "str_num::opt_u64_serde")]
+    pub seq: Option<u64>,
+    /// Logical timestamp in nanoseconds (`t`).
+    #[serde(default, with = "str_num::opt_u64_serde")]
+    pub t: Option<u64>,
+    /// Exchange order identifier.
+    #[serde(
+        serialize_with = "str_num::serialize_u64",
+        deserialize_with = "str_num::deserialize_u64"
+    )]
+    pub order_id: u64,
+    /// Client order identifier within its session.
+    #[serde(
+        serialize_with = "str_num::serialize_u64",
+        deserialize_with = "str_num::deserialize_u64"
+    )]
+    pub cl_ord_id: u64,
+    /// Owner session identifier (`0` for venue liquidation orders).
+    pub session: u32,
+    /// Numeric instrument identifier.
+    pub instrument: u32,
+    /// Order side (`buy` or `sell`).
+    pub side: Side,
+    /// Optional hedge-mode position leg (`long` or `short`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position_side: Option<PositionSide>,
+    /// Optional visible display quantity in lots for an iceberg order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_qty: Option<Lots>,
+    /// Limit price in ticks.
+    pub price: Ticks,
+    /// Remaining open quantity in lots.
+    pub leaves: Lots,
+    /// Cumulative filled quantity in lots.
+    pub cum_qty: Lots,
+    /// Current open order status (`new` or `partiallyFilled`).
+    pub status: OpenOrderStatus,
+}
+
 /// Typed view of a server WebSocket `accountSnapshot` frame ([`ServerMessage::AccountSnapshot`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -739,6 +897,21 @@ pub struct WsAccountSnapshot {
     /// Optional active account position mode (`oneWay` or `hedge`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub position_mode: Option<PositionMode>,
+}
+
+impl WsAccountSnapshot {
+    /// Decodes [`Self::orders`] into typed [`OpenOrder`] rows (including optional
+    /// `display_qty` and `position_side`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Json`] if any order entry does not match [`OpenOrder`].
+    pub fn open_orders(&self) -> Result<Vec<OpenOrder>> {
+        self.orders
+            .iter()
+            .map(|v| serde_json::from_value::<OpenOrder>(v.clone()).map_err(Error::from))
+            .collect()
+    }
 }
 
 impl ServerMessage {
@@ -834,6 +1007,66 @@ impl ServerMessage {
             _ => None,
         }
     }
+
+    /// Parses a [`ServerMessage::BookSnapshot`] payload into a typed [`WsBookUpdate`].
+    ///
+    /// Returns `None` if `self` is not [`ServerMessage::BookSnapshot`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Json`] if the payload does not match [`WsBookUpdate`].
+    pub fn as_book_snapshot(&self) -> Option<Result<WsBookUpdate>> {
+        match self {
+            Self::BookSnapshot(val) => {
+                Some(serde_json::from_value(val.clone()).map_err(Error::from))
+            }
+            _ => None,
+        }
+    }
+
+    /// Parses a [`ServerMessage::BookDelta`] payload into a typed [`WsBookUpdate`].
+    ///
+    /// Returns `None` if `self` is not [`ServerMessage::BookDelta`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Json`] if the payload does not match [`WsBookUpdate`].
+    pub fn as_book_delta(&self) -> Option<Result<WsBookUpdate>> {
+        match self {
+            Self::BookDelta(val) => Some(serde_json::from_value(val.clone()).map_err(Error::from)),
+            _ => None,
+        }
+    }
+
+    /// Parses a [`ServerMessage::OrderAccepted`] payload into a typed [`WsOrderAccepted`].
+    ///
+    /// Returns `None` if `self` is not [`ServerMessage::OrderAccepted`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Json`] if the payload does not match [`WsOrderAccepted`].
+    pub fn as_order_accepted(&self) -> Option<Result<WsOrderAccepted>> {
+        match self {
+            Self::OrderAccepted(val) => {
+                Some(serde_json::from_value(val.clone()).map_err(Error::from))
+            }
+            _ => None,
+        }
+    }
+
+    /// Parses a [`ServerMessage::OpenOrder`] payload into a typed [`WsOpenOrder`].
+    ///
+    /// Returns `None` if `self` is not [`ServerMessage::OpenOrder`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Json`] if the payload does not match [`WsOpenOrder`].
+    pub fn as_open_order(&self) -> Option<Result<WsOpenOrder>> {
+        match self {
+            Self::OpenOrder(val) => Some(serde_json::from_value(val.clone()).map_err(Error::from)),
+            _ => None,
+        }
+    }
 }
 
 /// Close frame metadata received from the server when a WebSocket connection closes.
@@ -844,6 +1077,17 @@ pub struct WsCloseInfo {
     pub code: u16,
     /// UTF-8 close reason string sent by the server (for example `"NotAuthorized:revoked"`).
     pub reason: String,
+}
+
+/// Optional flags for [`WsClient::subscribe_with_options`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct SubscribeOptions {
+    /// Request Black-76 option Greeks on `mark` (`instruments`/`all`) or
+    /// `collateral` / `accountSnapshot` (`account`) frames.
+    pub greeks: bool,
+    /// Request per-level resting order queues on `bookSnapshot` and `bookDelta`
+    /// frames (`instruments` or `all` scope).
+    pub orders: bool,
 }
 
 /// Parameters for [`WsClient::new_order`].
@@ -871,6 +1115,8 @@ pub struct NewOrderRequest {
     pub reduce_only: bool,
     /// Optional position leg in hedge mode (`long` or `short`; omitted on the wire when `None`).
     pub position_side: Option<PositionSide>,
+    /// Optional visible display quantity in lots for an iceberg order (omitted when `None`).
+    pub display_qty: Option<Lots>,
 }
 
 /// Parameters for [`WsClient::place_trigger`].
@@ -1342,12 +1588,11 @@ impl WsClient {
         Ok(())
     }
 
-    /// Subscribes to a market data or account scope (without option Greeks).
+    /// Subscribes to a market data or account scope (without option Greeks or order queues).
     ///
-    /// Does not include `"greeks"` on the wire for backward compatibility with
-    /// pre-1.2.80 servers. Use [`Self::subscribe_with_greeks`] to opt in to
-    /// Black-76 option Greeks on `mark` (`instruments`/`all`) or `collateral` /
-    /// `accountSnapshot` (`account`) frames.
+    /// Does not include `"greeks"` or `"orders"` on the wire for backward compatibility.
+    /// Use [`Self::subscribe_with_options`] (or [`Self::subscribe_with_greeks`]) to opt in
+    /// to Black-76 option Greeks and/or per-level resting order queues.
     ///
     /// # Errors
     ///
@@ -1363,7 +1608,7 @@ impl WsClient {
         scope: WsScope,
         instruments: Option<Vec<u32>>,
     ) -> Result<()> {
-        self.subscribe_with_greeks(id, scope, instruments, false)
+        self.subscribe_with_options(id, scope, instruments, SubscribeOptions::default())
             .await
     }
 
@@ -1388,6 +1633,37 @@ impl WsClient {
         instruments: Option<Vec<u32>>,
         greeks: bool,
     ) -> Result<()> {
+        self.subscribe_with_options(
+            id,
+            scope,
+            instruments,
+            SubscribeOptions {
+                greeks,
+                orders: false,
+            },
+        )
+        .await
+    }
+
+    /// Subscribes to a market data or account scope with explicit [`SubscribeOptions`].
+    ///
+    /// Any flag left `false` is omitted from the serialized JSON frame for backward
+    /// compatibility with older servers.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidConfig`] if the serialized JSON frame exceeds
+    /// [`WS_MAX_MESSAGE_BYTES`] (`65,536` bytes), without writing to the socket
+    /// or closing the connection. Also returns [`Error::SlowConsumer`],
+    /// [`Error::HeartbeatTimeout`], [`Error::ConnectionClosed`],
+    /// [`Error::Json`], or [`Error::WebSocket`].
+    pub async fn subscribe_with_options(
+        &mut self,
+        id: u32,
+        scope: WsScope,
+        instruments: Option<Vec<u32>>,
+        options: SubscribeOptions,
+    ) -> Result<()> {
         let inst = if scope == WsScope::Instruments {
             instruments
         } else {
@@ -1397,7 +1673,8 @@ impl WsClient {
             id,
             scope,
             instruments: inst,
-            greeks,
+            greeks: options.greeks,
+            orders: options.orders,
         })
         .await
     }
@@ -1490,6 +1767,7 @@ impl WsClient {
             post_only: req.post_only,
             reduce_only: req.reduce_only,
             position_side: req.position_side,
+            display_qty: req.display_qty,
         })
         .await
     }
@@ -1704,12 +1982,25 @@ mod tests {
             scope: WsScope::All,
             instruments: None,
             greeks: false,
+            orders: false,
         })
         .unwrap();
         assert_eq!(sub["type"], "subscribe");
         assert_eq!(sub["scope"], "all");
         assert!(sub.get("instruments").is_none());
         assert!(sub.get("greeks").is_none());
+        assert!(sub.get("orders").is_none());
+
+        let sub_orders = serde_json::to_value(&ClientMessage::Subscribe {
+            id: 8,
+            scope: WsScope::Instruments,
+            instruments: Some(vec![42]),
+            greeks: false,
+            orders: true,
+        })
+        .unwrap();
+        assert_eq!(sub_orders["orders"], true);
+        assert!(sub_orders.get("greeks").is_none());
 
         let new_ord = serde_json::to_value(&ClientMessage::NewOrder {
             req_id: 1,
@@ -1723,6 +2014,7 @@ mod tests {
             post_only: false,
             reduce_only: false,
             position_side: None,
+            display_qty: None,
         })
         .unwrap();
         assert_eq!(new_ord["type"], "newOrder");
@@ -1735,6 +2027,7 @@ mod tests {
         assert!(new_ord.get("postOnly").is_none());
         assert!(new_ord.get("reduceOnly").is_none());
         assert!(new_ord.get("positionSide").is_none());
+        assert!(new_ord.get("displayQty").is_none());
 
         let flagged_ord = serde_json::to_value(&ClientMessage::NewOrder {
             req_id: 2,
@@ -1748,11 +2041,13 @@ mod tests {
             post_only: true,
             reduce_only: true,
             position_side: Some(PositionSide::Short),
+            display_qty: Some(Lots(2)),
         })
         .unwrap();
         assert_eq!(flagged_ord["postOnly"], true);
         assert_eq!(flagged_ord["reduceOnly"], true);
         assert_eq!(flagged_ord["positionSide"], "short");
+        assert_eq!(flagged_ord["displayQty"], "2");
 
         let mc = serde_json::to_value(&ClientMessage::MassCancel {
             req_id: 99,
@@ -2034,6 +2329,7 @@ mod tests {
                 post_only: false,
                 reduce_only: false,
                 position_side: None,
+                display_qty: None,
             })
             .await
             .unwrap();
@@ -2096,6 +2392,7 @@ mod tests {
                 post_only: false,
                 reduce_only: false,
                 position_side: None,
+                display_qty: None,
             })
             .await
             .unwrap_err();
@@ -2196,6 +2493,7 @@ mod tests {
                 post_only: false,
                 reduce_only: false,
                 position_side: None,
+                display_qty: None,
             })
             .await
             .unwrap_err();
@@ -2333,6 +2631,7 @@ mod tests {
                 post_only: false,
                 reduce_only: false,
                 position_side: None,
+                display_qty: None,
             })
             .await
             .unwrap_err();
@@ -2628,6 +2927,7 @@ mod tests {
             scope: WsScope::Instruments,
             instruments: Some(Vec::new()),
             greeks: false,
+            orders: false,
         })
         .unwrap()
         .len();
@@ -2648,6 +2948,7 @@ mod tests {
             scope: WsScope::Instruments,
             instruments: Some(instruments.clone()),
             greeks: false,
+            orders: false,
         })
         .unwrap();
         assert_eq!(serialized.len(), target_bytes);
@@ -2784,6 +3085,7 @@ mod tests {
             scope: WsScope::Account,
             instruments: None,
             greeks: false,
+            orders: false,
         })
         .unwrap();
         assert_eq!(
@@ -2795,6 +3097,7 @@ mod tests {
             })
         );
         assert!(sub_default.get("greeks").is_none());
+        assert!(sub_default.get("orders").is_none());
 
         // `subscribe_account_greeks` golden vector.
         let sub_account_greeks = serde_json::to_value(&ClientMessage::Subscribe {
@@ -2802,6 +3105,7 @@ mod tests {
             scope: WsScope::Account,
             instruments: None,
             greeks: true,
+            orders: false,
         })
         .unwrap();
         assert_eq!(
@@ -2820,6 +3124,7 @@ mod tests {
             scope: WsScope::All,
             instruments: None,
             greeks: true,
+            orders: false,
         })
         .unwrap();
         assert_eq!(
@@ -2837,6 +3142,7 @@ mod tests {
             scope: WsScope::Instruments,
             instruments: Some(vec![42]),
             greeks: true,
+            orders: false,
         })
         .unwrap();
         assert_eq!(
@@ -3100,6 +3406,228 @@ mod tests {
         assert_eq!(
             frames[2],
             serde_json::json!({"type": "subscribe", "id": 3, "scope": "all", "greeks": true})
+        );
+    }
+
+    #[test]
+    fn golden_ws_iceberg_vectors_and_book_orders_decoding() {
+        // Golden vector: `new_order_iceberg` from frontend/test/vectors/ws-orders.json
+        let new_order_iceberg = serde_json::to_value(&ClientMessage::NewOrder {
+            req_id: 13,
+            cl_ord_id: 13,
+            instrument: 42,
+            side: Side::Buy,
+            qty: Lots(10),
+            ord_type: OrderType::Limit,
+            price: Ticks(3001),
+            tif: Tif::Gtc,
+            post_only: false,
+            reduce_only: false,
+            position_side: None,
+            display_qty: Some(Lots(2)),
+        })
+        .unwrap();
+        assert_eq!(
+            new_order_iceberg,
+            serde_json::json!({
+                "type": "newOrder",
+                "reqId": "13",
+                "clOrdId": "13",
+                "instrument": 42,
+                "side": "buy",
+                "qty": "10",
+                "ordType": "limit",
+                "price": "3001",
+                "tif": "gtc",
+                "displayQty": "2"
+            })
+        );
+
+        // Golden vector: `open_order_iceberg` from frontend/test/vectors/ws-orders.json
+        let open_order_msg: ServerMessage = serde_json::from_value(serde_json::json!({
+            "type": "openOrder",
+            "seq": "121",
+            "t": "1806048000000000000",
+            "orderId": "5001",
+            "clOrdId": "12",
+            "session": 2,
+            "instrument": 42,
+            "side": "buy",
+            "displayQty": "2",
+            "price": "3001",
+            "leaves": "6",
+            "cumQty": "4",
+            "status": "partiallyFilled"
+        }))
+        .unwrap();
+        let open_order = open_order_msg.as_open_order().unwrap().unwrap();
+        assert_eq!(open_order.order_id, 5001);
+        assert_eq!(open_order.cl_ord_id, 12);
+        assert_eq!(open_order.display_qty, Some(Lots(2)));
+        assert_eq!(open_order.leaves, Lots(6));
+        assert_eq!(open_order.cum_qty, Lots(4));
+        assert_eq!(open_order.status, OpenOrderStatus::PartiallyFilled);
+
+        // `orderAccepted` with displayQty
+        let accepted_msg: ServerMessage = serde_json::from_value(serde_json::json!({
+            "type": "orderAccepted",
+            "acctSeq": "7",
+            "seq": "120",
+            "index": 2,
+            "t": "1806048000000000000",
+            "session": 3,
+            "replayed": false,
+            "orderId": "5001",
+            "clOrdId": "13",
+            "instrument": 42,
+            "side": "buy",
+            "cumQty": "0",
+            "cumCash": "0",
+            "leaves": "10",
+            "status": "new",
+            "reqRef": "13",
+            "reqSession": 3,
+            "limit": "3001",
+            "displayQty": "2"
+        }))
+        .unwrap();
+        let accepted = accepted_msg.as_order_accepted().unwrap().unwrap();
+        assert_eq!(accepted.order_id, 5001);
+        assert_eq!(accepted.display_qty, Some(Lots(2)));
+
+        // `accountSnapshot.open_orders()` decodes iceberg `displayQty`
+        let snap_msg: ServerMessage = serde_json::from_value(serde_json::json!({
+            "type": "accountSnapshot",
+            "id": 4,
+            "seq": "121",
+            "t": "1806048000000000000",
+            "orders": [
+                {
+                    "orderId": "5001",
+                    "clOrdId": "13",
+                    "session": 2,
+                    "instrument": 42,
+                    "side": "buy",
+                    "displayQty": "2",
+                    "price": "3001",
+                    "leaves": "6",
+                    "cumQty": "4",
+                    "status": "partiallyFilled"
+                }
+            ]
+        }))
+        .unwrap();
+        let snap = snap_msg.as_account_snapshot().unwrap().unwrap();
+        let open_orders = snap.open_orders().unwrap();
+        assert_eq!(open_orders.len(), 1);
+        assert_eq!(open_orders[0].display_qty, Some(Lots(2)));
+
+        // `bookSnapshot` and `bookDelta` with per-level `orders`
+        let book_snap: ServerMessage = serde_json::from_value(serde_json::json!({
+            "type": "bookSnapshot",
+            "feedSeq": "1",
+            "releaseT": "100",
+            "instrument": 42,
+            "instSeq": "5",
+            "part": 0,
+            "lastPart": true,
+            "levels": [
+                {
+                    "side": "bid",
+                    "price": "3001",
+                    "qty": "5",
+                    "orders": [
+                        {"orderId": "5001", "qty": "2"},
+                        {"orderId": "5002", "qty": "3"}
+                    ]
+                }
+            ]
+        }))
+        .unwrap();
+        let parsed_snap = book_snap.as_book_snapshot().unwrap().unwrap();
+        assert_eq!(parsed_snap.instrument, 42);
+        assert_eq!(parsed_snap.levels.len(), 1);
+        assert_eq!(parsed_snap.levels[0].orders.as_ref().unwrap().len(), 2);
+        assert_eq!(
+            parsed_snap.levels[0].orders.as_ref().unwrap()[0].order_id,
+            5001
+        );
+    }
+
+    #[tokio::test]
+    async fn ws_subscribe_with_options_wire_frames() {
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::accept_async;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(sock).await.unwrap();
+            let _hello = ws.next().await.unwrap().unwrap();
+            ws.send(Message::Text(
+                r#"{"type":"welcome","protocol":1,"feed":1}"#.into(),
+            ))
+            .await
+            .unwrap();
+
+            let mut received = Vec::new();
+            for _ in 0..3 {
+                let Message::Text(txt) = ws.next().await.unwrap().unwrap() else {
+                    panic!("expected text frame");
+                };
+                received.push(serde_json::from_str::<Value>(txt.as_str()).unwrap());
+            }
+            ws.close(None).await.ok();
+            received
+        });
+
+        let mut client = WsClient::connect(&format!("ws://{addr}/ws"), "tok.test")
+            .await
+            .unwrap();
+        client
+            .subscribe_with_options(
+                1,
+                WsScope::Instruments,
+                Some(vec![42]),
+                SubscribeOptions {
+                    greeks: false,
+                    orders: true,
+                },
+            )
+            .await
+            .unwrap();
+        client
+            .subscribe_with_options(
+                2,
+                WsScope::All,
+                None,
+                SubscribeOptions {
+                    greeks: true,
+                    orders: true,
+                },
+            )
+            .await
+            .unwrap();
+        client
+            .subscribe_with_options(3, WsScope::All, None, SubscribeOptions::default())
+            .await
+            .unwrap();
+        client.close().await.unwrap();
+
+        let frames = server.await.unwrap();
+        assert_eq!(
+            frames[0],
+            serde_json::json!({"type": "subscribe", "id": 1, "scope": "instruments", "instruments": [42], "orders": true})
+        );
+        assert_eq!(
+            frames[1],
+            serde_json::json!({"type": "subscribe", "id": 2, "scope": "all", "greeks": true, "orders": true})
+        );
+        assert_eq!(
+            frames[2],
+            serde_json::json!({"type": "subscribe", "id": 3, "scope": "all"})
         );
     }
 }

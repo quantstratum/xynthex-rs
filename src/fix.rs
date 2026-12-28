@@ -147,6 +147,13 @@ impl FixMessage {
         let effect = self.get(77)?;
         PositionSide::from_fix_side_and_effect(side, effect)
     }
+
+    /// Returns the iceberg visible quantity from `MaxFloor (111)` in lots, if present and valid.
+    #[must_use]
+    #[inline]
+    pub fn max_floor(&self) -> Option<Lots> {
+        self.get(111)?.parse::<u64>().ok().map(Lots)
+    }
 }
 
 /// Formats the current UTC wall-clock time as FIX `YYYYMMDD-HH:MM:SS.sss`.
@@ -587,13 +594,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin> FixClient<S> {
         self.send_raw("1", &[(112, test_req_id.to_owned())]).await
     }
 
-    /// Sends a FIX 4.4 `NewOrderSingle (D)` message.
+    /// Sends a FIX 4.4 `NewOrderSingle (D)` message (without `MaxFloor (111)`).
     ///
     /// `price` and `stop_px` are exact decimal USDC strings (multiples of `tick`).
     /// `exec_inst` encodes `ExecInst (18)` (`"6"` post-only, `"E"` reduce-only, `"6 E"` both).
     /// `oco_group` encodes `OcoGroup (20021)` on conditional trigger orders when `Some(g)` (`g != 0`).
     /// `position_side` encodes `PositionEffect (77)` (`"O"` or `"C"`) right after `Side (54)`
     /// when `Some(leg)`, and omits tag `77` when `None`.
+    ///
+    /// Use [`Self::new_order_single_with_max_floor`] to submit an iceberg order with `MaxFloor (111)`.
     ///
     /// # Errors
     ///
@@ -616,6 +625,51 @@ impl<S: AsyncRead + AsyncWrite + Unpin> FixClient<S> {
         oco_group: Option<u64>,
         position_side: Option<PositionSide>,
     ) -> Result<()> {
+        self.new_order_single_with_max_floor(
+            cl_ord_id,
+            symbol,
+            security_id,
+            side,
+            qty,
+            ord_type,
+            price,
+            stop_px,
+            tif,
+            exec_inst,
+            trigger_source,
+            oco_group,
+            position_side,
+            None,
+        )
+        .await
+    }
+
+    /// Sends a FIX 4.4 `NewOrderSingle (D)` message with an optional iceberg `MaxFloor (111)`.
+    ///
+    /// When `max_floor` is `Some(lots)`, encodes `111=<lots>`; when `None`, tag `111` is omitted.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::HeartbeatTimeout`], [`Error::ConnectionClosed`], [`Error::Io`], or
+    /// [`Error::InvalidConfig`] if `cl_ord_id == 0` or neither `symbol` nor `security_id` is supplied.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn new_order_single_with_max_floor(
+        &mut self,
+        cl_ord_id: u64,
+        symbol: Option<&str>,
+        security_id: Option<u32>,
+        side: Side,
+        qty: Lots,
+        ord_type: FixOrdType,
+        price: Option<&str>,
+        stop_px: Option<&str>,
+        tif: Option<Tif>,
+        exec_inst: ExecInst,
+        trigger_source: Option<TriggerSource>,
+        oco_group: Option<u64>,
+        position_side: Option<PositionSide>,
+        max_floor: Option<Lots>,
+    ) -> Result<()> {
         if let Some(err) = self.closed_error() {
             return Err(err);
         }
@@ -634,6 +688,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> FixClient<S> {
             trigger_source,
             oco_group,
             position_side,
+            max_floor,
             &utc_timestamp_now(),
         )?;
         self.send_raw("D", &body).await
@@ -718,7 +773,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> FixClient<S> {
         self.send_raw("F", &body).await
     }
 
-    /// Sends a FIX 4.4 `OrderCancelReplaceRequest (G)` message.
+    /// Sends a FIX 4.4 `OrderCancelReplaceRequest (G)` message (without `MaxFloor (111)`).
+    ///
+    /// Use [`Self::replace_order_with_max_floor`] to restate `MaxFloor (111)` on an iceberg order.
     ///
     /// # Errors
     ///
@@ -736,13 +793,48 @@ impl<S: AsyncRead + AsyncWrite + Unpin> FixClient<S> {
         qty: Lots,
         price: &str,
     ) -> Result<()> {
+        self.replace_order_with_max_floor(
+            cl_ord_id,
+            orig_cl_ord_id,
+            order_id,
+            symbol,
+            security_id,
+            side,
+            qty,
+            price,
+            None,
+        )
+        .await
+    }
+
+    /// Sends a FIX 4.4 `OrderCancelReplaceRequest (G)` message with an optional
+    /// restated `MaxFloor (111)` (which may restate an iceberg order's display quantity,
+    /// not change it).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::HeartbeatTimeout`], [`Error::ConnectionClosed`], [`Error::Io`],
+    /// or [`Error::InvalidConfig`] if `cl_ord_id == 0`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn replace_order_with_max_floor(
+        &mut self,
+        cl_ord_id: u64,
+        orig_cl_ord_id: u64,
+        order_id: Option<u64>,
+        symbol: Option<&str>,
+        security_id: Option<u32>,
+        side: Side,
+        qty: Lots,
+        price: &str,
+        max_floor: Option<Lots>,
+    ) -> Result<()> {
         if let Some(err) = self.closed_error() {
             return Err(err);
         }
         if cl_ord_id == 0 {
             return Err(Error::InvalidConfig("ClOrdID (11) must be >= 1".to_owned()));
         }
-        let mut body = Vec::with_capacity(12);
+        let mut body = Vec::with_capacity(13);
         body.push((11, cl_ord_id.to_string()));
         body.push((41, orig_cl_ord_id.to_string()));
         if let Some(oid) = order_id {
@@ -762,6 +854,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> FixClient<S> {
         body.push((40, "2".to_owned()));
         body.push((44, price.to_owned()));
         body.push((59, "1".to_owned()));
+        if let Some(mf) = max_floor {
+            body.push((111, mf.as_u64().to_string()));
+        }
         self.send_raw("G", &body).await
     }
 
@@ -900,6 +995,7 @@ fn build_new_order_single_body(
     trigger_source: Option<TriggerSource>,
     oco_group: Option<u64>,
     position_side: Option<PositionSide>,
+    max_floor: Option<Lots>,
     transact_time: &str,
 ) -> Result<Vec<(u32, String)>> {
     if cl_ord_id == 0 {
@@ -911,7 +1007,7 @@ fn build_new_order_single_body(
         ));
     }
 
-    let mut body = Vec::with_capacity(17);
+    let mut body = Vec::with_capacity(18);
     body.push((11, cl_ord_id.to_string()));
     body.push((1, account_id.to_string()));
     if let Some(sym) = symbol {
@@ -939,6 +1035,9 @@ fn build_new_order_single_body(
     }
     if let Some(inst) = exec_inst.to_fix() {
         body.push((18, inst.to_owned()));
+    }
+    if let Some(mf) = max_floor {
+        body.push((111, mf.as_u64().to_string()));
     }
     if let Some(src) = trigger_source {
         body.push((20019, src.to_fix().to_owned()));
@@ -1091,6 +1190,7 @@ mod tests {
             None,
             Some(77),
             None,
+            None,
             "20261215-06:00:00.000",
         )
         .unwrap();
@@ -1106,6 +1206,8 @@ mod tests {
         assert_eq!(msg.get(18), Some("6 E"));
         assert_eq!(msg.get(20021), Some("77"));
         assert_eq!(msg.get(77), None);
+        assert_eq!(msg.get(111), None);
+        assert_eq!(msg.max_floor(), None);
 
         let post_only_body = build_new_order_single_body(
             42,
@@ -1122,6 +1224,7 @@ mod tests {
             None,
             Some(0),
             None,
+            None,
             "20261215-06:00:00.000",
         )
         .unwrap();
@@ -1137,6 +1240,107 @@ mod tests {
         assert_eq!(post_only_msg.get(18), Some("6"));
         assert_eq!(post_only_msg.get(20021), None);
         assert_eq!(post_only_msg.get(77), None);
+    }
+
+    #[tokio::test]
+    async fn fix_max_floor_tag_111_encodes_on_d_and_g_and_decodes_on_exec_report() {
+        // NewOrderSingle (D) with MaxFloor (111)
+        let iceberg_body = build_new_order_single_body(
+            42,
+            3001,
+            Some("XYZ-PERP"),
+            None,
+            Side::Buy,
+            Lots(10),
+            FixOrdType::Limit,
+            Some("3001"),
+            None,
+            Some(Tif::Gtc),
+            ExecInst::NONE,
+            None,
+            None,
+            None,
+            Some(Lots(2)),
+            "20261228-12:00:00.000",
+        )
+        .unwrap();
+        let raw_d = encode_message(
+            "D",
+            1,
+            "ACC42",
+            FIX_TARGET_COMP_ID,
+            "20261228-12:00:00.000",
+            &iceberg_body,
+        );
+        let decoded_d = decode_message(&raw_d).unwrap();
+        assert_eq!(decoded_d.get(111), Some("2"));
+        assert_eq!(decoded_d.max_floor(), Some(Lots(2)));
+
+        // ExecutionReport (8) carrying MaxFloor (111)
+        let exec_raw = encode_message(
+            "8",
+            2,
+            FIX_TARGET_COMP_ID,
+            "ACC42",
+            "20261228-12:00:00.000",
+            &[
+                (37, "5001".to_owned()),
+                (11, "3001".to_owned()),
+                (150, "0".to_owned()),
+                (39, "0".to_owned()),
+                (54, "1".to_owned()),
+                (38, "10".to_owned()),
+                (111, "2".to_owned()),
+            ],
+        );
+        let exec_msg = decode_message(&exec_raw).unwrap();
+        assert_eq!(exec_msg.msg_type, FixMsgType::ExecutionReport);
+        assert_eq!(exec_msg.max_floor(), Some(Lots(2)));
+
+        // OrderCancelReplaceRequest (G) via FixClient::replace_order_with_max_floor
+        let (client_io, mut server_io) = tokio::io::duplex(4096);
+        let mut client = FixClient::from_stream(client_io, 42, "tok");
+        client
+            .replace_order_with_max_floor(
+                3002,
+                3001,
+                Some(5001),
+                Some("XYZ-PERP"),
+                None,
+                Side::Buy,
+                Lots(12),
+                "3002",
+                Some(Lots(2)),
+            )
+            .await
+            .unwrap();
+        client
+            .replace_order(
+                3003,
+                3002,
+                Some(5001),
+                Some("XYZ-PERP"),
+                None,
+                Side::Buy,
+                Lots(12),
+                "3003",
+            )
+            .await
+            .unwrap();
+        drop(client);
+
+        let mut buf = Vec::new();
+        server_io.read_to_end(&mut buf).await.unwrap();
+        let mut bm = BytesMut::from(buf.as_slice());
+        let g1 = decode_message(&try_extract_frame(&mut bm).unwrap().unwrap()).unwrap();
+        assert_eq!(g1.get(35), Some("G"));
+        assert_eq!(g1.get(111), Some("2"));
+        assert_eq!(g1.max_floor(), Some(Lots(2)));
+
+        let g2 = decode_message(&try_extract_frame(&mut bm).unwrap().unwrap()).unwrap();
+        assert_eq!(g2.get(35), Some("G"));
+        assert_eq!(g2.get(111), None);
+        assert_eq!(g2.max_floor(), None);
     }
 
     #[test]
@@ -1163,6 +1367,7 @@ mod tests {
                 None,
                 None,
                 Some(leg),
+                None,
                 "20261215-06:00:00.000",
             )
             .unwrap();

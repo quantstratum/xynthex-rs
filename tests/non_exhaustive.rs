@@ -204,6 +204,7 @@ fn client_sent_sbe_md_and_oe_variants_can_be_built_and_matched_with_dot_dot() {
         SbeMdMessage::Subscribe {
             request_id: 1,
             scope: 0,
+            orders: false,
             instruments: vec![1, 2],
         },
         SbeMdMessage::Unsubscribe {
@@ -236,6 +237,7 @@ fn client_sent_sbe_md_and_oe_variants_can_be_built_and_matched_with_dot_dot() {
             price: Ticks(100),
             tif: 0,
             exec_inst: 0,
+            display_qty: Lots(0),
         },
         SbeOeMessage::CancelOrder {
             by: 0,

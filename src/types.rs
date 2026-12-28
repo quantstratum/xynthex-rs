@@ -254,7 +254,7 @@ impl fmt::Display for Dec128 {
     }
 }
 
-/// Unified Xynthex S1 reason codes (`0..=35`).
+/// Unified Xynthex S1 reason codes (`0..=36`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase")]
 #[repr(u16)]
@@ -332,6 +332,8 @@ pub enum ReasonCode {
     UnknownPosition = 34,
     /// `35`: Missing or invalid `positionSide` for the account's position mode or instrument.
     PositionSide = 35,
+    /// `36`: Invalid iceberg `displayQty` (zero, below `minQty`, above `qty`, below `qty/100`, or non-resting order).
+    InvalidDisplayQty = 36,
 }
 
 impl ReasonCode {
@@ -375,6 +377,7 @@ impl ReasonCode {
             33 => Some(Self::ReduceOnlyWouldIncrease),
             34 => Some(Self::UnknownPosition),
             35 => Some(Self::PositionSide),
+            36 => Some(Self::InvalidDisplayQty),
             _ => None,
         }
     }
@@ -433,6 +436,7 @@ impl ReasonCode {
             Self::ReduceOnlyWouldIncrease => "ReduceOnlyWouldIncrease",
             Self::UnknownPosition => "UnknownPosition",
             Self::PositionSide => "PositionSide",
+            Self::InvalidDisplayQty => "InvalidDisplayQty",
         }
     }
 }
@@ -1788,8 +1792,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn reason_codes_cover_zero_through_thirty_five() {
-        for code in 0..=35u16 {
+    fn reason_codes_cover_zero_through_thirty_six() {
+        for code in 0..=36u16 {
             let reason = ReasonCode::from_code(code).expect("valid S1 code");
             assert_eq!(ReasonCode::from_u16(code), Some(reason));
             assert_eq!(reason.as_u16(), code);
@@ -1823,7 +1827,20 @@ mod tests {
             serde_json::from_str::<ReasonCode>("\"PositionSide\"").unwrap(),
             ReasonCode::PositionSide
         );
-        assert_eq!(ReasonCode::from_code(36), None);
+        assert_eq!(
+            ReasonCode::from_u16(36),
+            Some(ReasonCode::InvalidDisplayQty)
+        );
+        assert_eq!(ReasonCode::InvalidDisplayQty.as_str(), "InvalidDisplayQty");
+        assert_eq!(
+            serde_json::to_string(&ReasonCode::InvalidDisplayQty).unwrap(),
+            "\"InvalidDisplayQty\""
+        );
+        assert_eq!(
+            serde_json::from_str::<ReasonCode>("\"InvalidDisplayQty\"").unwrap(),
+            ReasonCode::InvalidDisplayQty
+        );
+        assert_eq!(ReasonCode::from_code(37), None);
         assert_eq!(ReasonCode::from_code(u16::MAX), None);
     }
 

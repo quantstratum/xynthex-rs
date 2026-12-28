@@ -1063,6 +1063,7 @@ impl<'a> RestTrading<'a> {
                 post_only: false,
                 reduce_only: ticket.reduce_only,
                 position_side: ticket.position_side,
+                display_qty: None,
             };
             match self.rest.place_order(&body).await {
                 Ok(ans) => {
@@ -1799,6 +1800,7 @@ impl<'a> WsTrading<'a> {
                     post_only: false,
                     reduce_only: ticket.reduce_only,
                     position_side: ticket.position_side,
+                    display_qty: None,
                 })
                 .await?;
 

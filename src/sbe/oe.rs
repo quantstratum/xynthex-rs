@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 
-//! SBE Order Entry templates (`schemaId = 22617`, `version = 5`, templates
+//! SBE Order Entry templates (`schemaId = 22617`, `version = 6`, templates
 //! `100..=130`) and async [`SbeOeClient`] over FIXP + SOFH + TLS
 //! (`xynthex.quantstratum.com:9879`).
 
@@ -101,7 +101,7 @@ pub struct SbePlaceTrigger {
     pub position_side: Option<PositionSide>,
 }
 
-/// All SBE Order Entry templates (`100..=130`, Schema `22617`, Version `5`).
+/// All SBE Order Entry templates (`100..=130`, Schema `22617`, Version `6`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum SbeOeMessage {
@@ -133,6 +133,8 @@ pub enum SbeOeMessage {
         /// Execution instruction bitflags (`0x01` post-only, `0x02` reduce-only,
         /// `0x04` long leg, `0x08` short leg; v4/v5 `@39`).
         exec_inst: u8,
+        /// Visible display quantity in lots for an iceberg order (`Lots(0)` for plain orders; v6 `@40`).
+        display_qty: Lots,
     },
     /// Template `102`: Cancel order request.
     CancelOrder {
@@ -234,6 +236,8 @@ pub enum SbeOeMessage {
         limit: Ticks,
         /// Optional hedge-mode position leg (v5 `@115`).
         position_side: Option<PositionSide>,
+        /// Visible display quantity in lots for an iceberg order (`Lots(0)` for plain orders; v6 `@116`).
+        display_qty: Lots,
     },
     /// Template `112`: Order rejected report.
     #[non_exhaustive]
@@ -546,7 +550,9 @@ pub fn encode_credentials(account: u32, cod: CodMode, secret: &str) -> Result<Ve
     Ok(w.into_bytes())
 }
 
-/// Encodes `NewOrder (101)` (v4, block 40).
+/// Encodes `NewOrder (101)` (v6, block 48) with `displayQty = 0` (plain order).
+///
+/// Use [`encode_new_order_with_display_qty`] to submit an iceberg order.
 #[must_use]
 #[allow(clippy::too_many_arguments)]
 pub fn encode_new_order(
@@ -559,7 +565,28 @@ pub fn encode_new_order(
     tif: Tif,
     exec_inst: ExecInst,
 ) -> Vec<u8> {
-    let mut w = SbeWriter::with_header(app_header(40, 101));
+    encode_new_order_with_display_qty(
+        cl_ord_id, instrument, side, qty, ord_type, price, tif, exec_inst, None,
+    )
+}
+
+/// Encodes `NewOrder (101)` (v6, block 48) with an optional iceberg `display_qty`.
+///
+/// When `display_qty` is `None`, encodes `0` at offset 40 (plain order).
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn encode_new_order_with_display_qty(
+    cl_ord_id: u64,
+    instrument: u32,
+    side: Side,
+    qty: Lots,
+    ord_type: OrderType,
+    price: Ticks,
+    tif: Tif,
+    exec_inst: ExecInst,
+    display_qty: Option<Lots>,
+) -> Vec<u8> {
+    let mut w = SbeWriter::with_header(app_header(48, 101));
     w.write_u64(cl_ord_id);
     w.write_u32(instrument);
     w.write_u8(side.to_sbe());
@@ -568,6 +595,7 @@ pub fn encode_new_order(
     w.write_ticks128(price);
     w.write_u8(tif.to_sbe());
     w.write_u8(exec_inst.to_sbe());
+    w.write_u64(display_qty.map_or(0, Lots::as_u64));
     w.into_bytes()
 }
 
@@ -697,6 +725,12 @@ pub fn decode_oe_message(payload: &[u8]) -> Result<SbeOeMessage> {
             } else {
                 0
             };
+            let display_qty = if hdr.version >= 6 && hdr.block_length >= 48 {
+                Lots(r.read_u64()?)
+            } else {
+                Lots(0)
+            };
+            r.seek(block_end)?;
             Ok(SbeOeMessage::NewOrder {
                 cl_ord_id,
                 instrument,
@@ -706,6 +740,7 @@ pub fn decode_oe_message(payload: &[u8]) -> Result<SbeOeMessage> {
                 price,
                 tif,
                 exec_inst,
+                display_qty,
             })
         }
         102 => {
@@ -810,12 +845,19 @@ pub fn decode_oe_message(payload: &[u8]) -> Result<SbeOeMessage> {
             } else {
                 None
             };
+            let display_qty = if hdr.version >= 6 && hdr.block_length >= 124 {
+                Lots(r.read_u64()?)
+            } else {
+                Lots(0)
+            };
+            r.seek(block_end)?;
             Ok(SbeOeMessage::OrderAccepted {
                 hdr: ord_hdr,
                 req_ref,
                 req_session,
                 limit,
                 position_side,
+                display_qty,
             })
         }
         112 => {
@@ -1373,7 +1415,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SbeOeClient<S> {
         }
     }
 
-    /// Sends a `NewOrder (101)` message wrapped in SOFH.
+    /// Sends a `NewOrder (101)` message wrapped in SOFH with `displayQty = 0`.
+    ///
+    /// Use [`Self::new_order_with_display_qty`] to submit an iceberg order.
     ///
     /// # Errors
     ///
@@ -1391,11 +1435,44 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SbeOeClient<S> {
         tif: Tif,
         exec_inst: ExecInst,
     ) -> Result<()> {
+        self.new_order_with_display_qty(
+            cl_ord_id, instrument, side, qty, ord_type, price, tif, exec_inst, None,
+        )
+        .await
+    }
+
+    /// Sends a `NewOrder (101)` message wrapped in SOFH with an optional iceberg `display_qty`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::HeartbeatTimeout`], [`Error::ConnectionClosed`], [`Error::Io`],
+    /// [`Error::SbeCodec`], or [`Error::Overflow`].
+    #[allow(clippy::too_many_arguments)]
+    pub async fn new_order_with_display_qty(
+        &mut self,
+        cl_ord_id: u64,
+        instrument: u32,
+        side: Side,
+        qty: Lots,
+        ord_type: OrderType,
+        price: Ticks,
+        tif: Tif,
+        exec_inst: ExecInst,
+        display_qty: Option<Lots>,
+    ) -> Result<()> {
         if let Some(err) = self.closed_error() {
             return Err(err);
         }
-        let payload = encode_new_order(
-            cl_ord_id, instrument, side, qty, ord_type, price, tif, exec_inst,
+        let payload = encode_new_order_with_display_qty(
+            cl_ord_id,
+            instrument,
+            side,
+            qty,
+            ord_type,
+            price,
+            tif,
+            exec_inst,
+            display_qty,
         );
         self.send_app(&payload).await
     }
@@ -1724,10 +1801,10 @@ mod tests {
                 position_side: Some(PositionSide::Long),
             },
         );
-        assert_eq!(no.len(), 8 + 40);
+        assert_eq!(no.len(), 8 + 48);
         let no_hdr = SbeHeader::read_from(&no).unwrap();
-        assert_eq!(no_hdr.version, 5);
-        assert_eq!(no_hdr.block_length, 40);
+        assert_eq!(no_hdr.version, 6);
+        assert_eq!(no_hdr.block_length, 48);
         assert_eq!(
             decode_oe_message(&no).unwrap(),
             SbeOeMessage::NewOrder {
@@ -1739,6 +1816,34 @@ mod tests {
                 price: Ticks(50_000),
                 tif: 0,
                 exec_inst: 0x07,
+                display_qty: Lots(0),
+            }
+        );
+
+        let no_ice = encode_new_order_with_display_qty(
+            1002,
+            7,
+            Side::Buy,
+            Lots(100),
+            OrderType::Limit,
+            Ticks(50_000),
+            Tif::Gtc,
+            ExecInst::NONE,
+            Some(Lots(10)),
+        );
+        assert_eq!(no_ice.len(), 8 + 48);
+        assert_eq!(
+            decode_oe_message(&no_ice).unwrap(),
+            SbeOeMessage::NewOrder {
+                cl_ord_id: 1002,
+                instrument: 7,
+                side: 0,
+                qty: Lots(100),
+                ord_type: 0,
+                price: Ticks(50_000),
+                tif: 0,
+                exec_inst: 0,
+                display_qty: Lots(10),
             }
         );
 
@@ -1820,7 +1925,7 @@ mod tests {
         let mc_hdr = SbeHeader::read_from(&mc).unwrap();
         assert_eq!(mc_hdr.template_id, 107);
         assert_eq!(mc_hdr.block_length, 7);
-        assert_eq!(mc_hdr.version, 5);
+        assert_eq!(mc_hdr.version, 6);
         assert_eq!(
             decode_oe_message(&mc).unwrap(),
             SbeOeMessage::MassCancel {
@@ -1861,6 +1966,39 @@ mod tests {
                 price: Ticks(12_345),
                 tif: 0,
                 exec_inst: 0,
+                display_qty: Lots(0),
+            }
+        );
+
+        // Legacy v5 NewOrder (blockLength == 40) decodes with display_qty == Lots(0).
+        let mut v5 = SbeWriter::with_header(SbeHeader {
+            block_length: 40,
+            template_id: 101,
+            schema_id: SCHEMA_ID_APP,
+            version: 5,
+        });
+        v5.write_u64(56);
+        v5.write_u32(2);
+        v5.write_u8(0);
+        v5.write_u64(10);
+        v5.write_u8(0);
+        v5.write_ticks128(Ticks(12_345));
+        v5.write_u8(0);
+        v5.write_u8(0x01);
+        let v5_bytes = v5.into_bytes();
+        assert_eq!(v5_bytes.len(), 8 + 40);
+        assert_eq!(
+            decode_oe_message(&v5_bytes).unwrap(),
+            SbeOeMessage::NewOrder {
+                cl_ord_id: 56,
+                instrument: 2,
+                side: 0,
+                qty: Lots(10),
+                ord_type: 0,
+                price: Ticks(12_345),
+                tif: 0,
+                exec_inst: 0x01,
+                display_qty: Lots(0),
             }
         );
 
@@ -2050,8 +2188,13 @@ mod tests {
 
     #[test]
     fn sbe_oe_v5_all_hedge_templates_and_v4_backward_compat() {
-        // 111 OrderAccepted (v5 block 116)
-        let mut w = SbeWriter::with_header(app_header(116, 111));
+        // 111 OrderAccepted (v5 block 116 -> display_qty = Lots(0))
+        let mut w = SbeWriter::with_header(SbeHeader {
+            block_length: 116,
+            template_id: 111,
+            schema_id: SCHEMA_ID_APP,
+            version: 5,
+        });
         write_test_ord_hdr(&mut w);
         w.write_u64(42);
         w.write_u32(5);
@@ -2063,6 +2206,26 @@ mod tests {
             decode_oe_message(&bytes).unwrap(),
             SbeOeMessage::OrderAccepted {
                 position_side: Some(PositionSide::Long),
+                display_qty: Lots(0),
+                ..
+            }
+        ));
+
+        // 111 OrderAccepted (v6 block 124 -> display_qty = Lots(2))
+        let mut w6 = SbeWriter::with_header(app_header(124, 111));
+        write_test_ord_hdr(&mut w6);
+        w6.write_u64(42);
+        w6.write_u32(5);
+        w6.write_ticks128(Ticks(10_000));
+        w6.write_u8(1); // Long
+        w6.write_u64(2); // displayQty@116
+        let bytes6 = w6.into_bytes();
+        assert_eq!(bytes6.len(), 8 + 124);
+        assert!(matches!(
+            decode_oe_message(&bytes6).unwrap(),
+            SbeOeMessage::OrderAccepted {
+                position_side: Some(PositionSide::Long),
+                display_qty: Lots(2),
                 ..
             }
         ));
