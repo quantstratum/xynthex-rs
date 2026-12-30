@@ -40,6 +40,12 @@ pub const DEFAULT_SBE_OE_PORT: u16 = 9879;
 /// Default SBE Market Data TLS port.
 pub const DEFAULT_SBE_MD_PORT: u16 = 9880;
 
+/// Default overall connect and handshake timeout (10 seconds) enforced by
+/// [`crate::sbe::oe::SbeOeClient::connect`], [`crate::sbe::md::SbeMdClient::connect`],
+/// [`crate::ws::WsClient::connect`], and [`crate::fix::FixClient::connect`] /
+/// [`crate::fix::FixClient::logon`].
+pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Price in integer ticks (`price = ticks * tick`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub struct Ticks(pub u128);
@@ -1535,7 +1541,7 @@ impl Default for ClientConfig {
             sbe_md_port: DEFAULT_SBE_MD_PORT,
             account_id: None,
             token: None,
-            timeout: Duration::from_secs(10),
+            timeout: DEFAULT_CONNECT_TIMEOUT,
         }
     }
 }
@@ -1556,13 +1562,20 @@ impl fmt::Debug for ClientConfig {
     }
 }
 
-/// Opens a rustls TLS connection to `host:port` using Mozilla's `webpki-roots`.
+/// Opens a rustls TLS connection to `host:port` using Mozilla's `webpki-roots`,
+/// bounded by `deadline`.
 ///
 /// # Errors
 ///
-/// Returns [`Error::Io`] if TCP connection or TLS handshake fails, or
-/// [`Error::Tls`] if `host` is not a valid DNS name or IP address.
-pub(crate) async fn connect_tls(host: &str, port: u16) -> Result<TlsStream<TcpStream>> {
+/// Returns [`Error::ConnectTimeout`] if TCP connect or the TLS handshake does not
+/// finish before `deadline`, [`Error::Io`] if TCP connection or TLS handshake fails,
+/// or [`Error::Tls`] if `host` is not a valid DNS name or IP address.
+pub(crate) async fn connect_tls_with_deadline(
+    host: &str,
+    port: u16,
+    deadline: Instant,
+    timeout: Duration,
+) -> Result<TlsStream<TcpStream>> {
     let mut root_store = RootCertStore::empty();
     root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
 
@@ -1577,10 +1590,99 @@ pub(crate) async fn connect_tls(host: &str, port: u16) -> Result<TlsStream<TcpSt
     let server_name = ServerName::try_from(host.to_owned())
         .map_err(|e| Error::Tls(format!("invalid server name '{host}': {e}")))?;
 
-    let tcp = TcpStream::connect((host, port)).await?;
+    let tcp = tokio::time::timeout_at(deadline, TcpStream::connect((host, port)))
+        .await
+        .map_err(|_| Error::ConnectTimeout {
+            timeout,
+            stage: "tcp",
+        })??;
     let _ = tcp.set_nodelay(true);
-    let stream = connector.connect(server_name, tcp).await?;
+    let stream = tokio::time::timeout_at(deadline, connector.connect(server_name, tcp))
+        .await
+        .map_err(|_| Error::ConnectTimeout {
+            timeout,
+            stage: "tls",
+        })??;
     Ok(stream)
+}
+
+/// Reads bytes into `read_buf` until `extract` yields a complete frame, enforcing
+/// an absolute `deadline` for an initial connect/logon handshake.
+///
+/// Cancellation safe: `read_buf` is preserved across polls, and already-buffered
+/// bytes are drained before declaring a timeout.
+pub(crate) async fn read_frame_with_deadline<S, F>(
+    stream: &mut S,
+    read_buf: &mut BytesMut,
+    deadline: Instant,
+    timeout: Duration,
+    stage: &'static str,
+    closed: &mut bool,
+    mut extract: F,
+) -> Result<Vec<u8>>
+where
+    S: AsyncRead + Unpin,
+    F: FnMut(&mut BytesMut) -> Result<Option<Vec<u8>>>,
+{
+    let mut chunk = [0u8; 4096];
+    loop {
+        if let Some(frame) = extract(read_buf)? {
+            return Ok(frame);
+        }
+
+        let immediate = std::future::poll_fn(|cx| {
+            let mut rb = ReadBuf::new(&mut chunk);
+            match Pin::new(&mut *stream).poll_read(cx, &mut rb) {
+                Poll::Ready(Ok(())) => Poll::Ready(Some(Ok(rb.filled().len()))),
+                Poll::Ready(Err(err)) => Poll::Ready(Some(Err(err))),
+                Poll::Pending => Poll::Ready(None),
+            }
+        })
+        .await;
+
+        match immediate {
+            Some(Ok(0)) => {
+                *closed = true;
+                return Err(Error::ConnectionClosed);
+            }
+            Some(Ok(n)) => {
+                if let Some(slice) = chunk.get(..n) {
+                    read_buf.extend_from_slice(slice);
+                }
+                continue;
+            }
+            Some(Err(err)) => {
+                if err.kind() != std::io::ErrorKind::TimedOut {
+                    *closed = true;
+                }
+                return Err(err.into());
+            }
+            None => {}
+        }
+
+        if Instant::now() >= deadline {
+            *closed = true;
+            return Err(Error::ConnectTimeout { timeout, stage });
+        }
+
+        match tokio::time::timeout_at(deadline, stream.read_buf(read_buf)).await {
+            Ok(Ok(0)) => {
+                *closed = true;
+                return Err(Error::ConnectionClosed);
+            }
+            Ok(Ok(_)) => {}
+            Ok(Err(err)) => {
+                if err.kind() != std::io::ErrorKind::TimedOut {
+                    *closed = true;
+                }
+                return Err(err.into());
+            }
+            Err(_) => {
+                *closed = true;
+                return Err(Error::ConnectTimeout { timeout, stage });
+            }
+        }
+    }
 }
 
 /// Reads bytes into `read_buf` until `extract` yields a complete frame, enforcing

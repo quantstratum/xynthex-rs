@@ -2,6 +2,8 @@
 
 //! Typed error definitions for `xynthex-rs`.
 
+use std::time::Duration;
+
 use thiserror::Error;
 
 /// Convenience result alias using [`enum@Error`].
@@ -85,6 +87,18 @@ pub enum Error {
         limit_ms: u64,
     },
 
+    /// Connecting to the server or completing the initial session handshake timed out.
+    #[error("{}", format_connect_timeout(*timeout, stage))]
+    #[non_exhaustive]
+    ConnectTimeout {
+        /// Configured connect/handshake timeout duration.
+        timeout: Duration,
+        /// Handshake stage that did not complete before the deadline (for example
+        /// `"tcp"`, `"tls"`, `"fixp-negotiate"`, `"fixp-establish"`, `"sbe-md-logon"`,
+        /// `"ws-upgrade"`, `"ws-welcome"`, or `"fix-logon"`).
+        stage: &'static str,
+    },
+
     /// Operation timed out.
     #[error("operation timed out")]
     Timeout,
@@ -139,6 +153,13 @@ fn format_api_error(status: u16, reason: &str, text: Option<&str>) -> String {
         Some(t) if !t.is_empty() => format!("api error (status {status}): {reason} ({t})"),
         _ => format!("api error (status {status}): {reason}"),
     }
+}
+
+fn format_connect_timeout(timeout: Duration, stage: &str) -> String {
+    format!(
+        "connect timeout during {stage} after {} ms",
+        timeout.as_millis()
+    )
 }
 
 fn format_fixp_reject(step: &str, code: u8, code_name: Option<&str>, reason: &str) -> String {

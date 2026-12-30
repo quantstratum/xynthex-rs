@@ -17,7 +17,10 @@ use crate::sbe::codec::{
     MD_MAX_FRAME, MD_PREFIX_LEN, SBE_HEADER_LEN, SCHEMA_ID_APP, SCHEMA_VERSION_APP, SbeHeader,
     SbeReader, SbeWriter, encode_md_frame,
 };
-use crate::types::{Dec128, Lots, Ticks, connect_tls, read_frame_with_liveness};
+use crate::types::{
+    DEFAULT_CONNECT_TIMEOUT, Dec128, Lots, Ticks, connect_tls_with_deadline,
+    read_frame_with_liveness,
+};
 
 /// SBE Market Data subscription scope (`Subscribe.scope` / `Unsubscribe.scope`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -1076,13 +1079,46 @@ impl SbeMdClient<TlsStream<TcpStream>> {
     /// Connects over TLS to `host:port`, sends `MdLogon (1)` with `token`, and waits
     /// for `MdLogonAck (2)`.
     ///
+    /// Enforces [`DEFAULT_CONNECT_TIMEOUT`] (10 seconds) across the entire TCP connect,
+    /// TLS handshake, and `MdLogon -> MdLogonAck` exchange. Use
+    /// [`Self::connect_with_timeout`] to configure a custom deadline.
+    ///
     /// # Errors
     ///
-    /// Returns [`Error::Io`], [`Error::Tls`], [`Error::SbeCodec`], [`Error::SbeMdReject`],
-    /// or [`Error::ConnectionClosed`].
+    /// Returns [`Error::ConnectTimeout`] if the connection or logon exceeds
+    /// [`DEFAULT_CONNECT_TIMEOUT`], or [`Error::Io`], [`Error::Tls`], [`Error::SbeCodec`],
+    /// [`Error::SbeMdReject`], or [`Error::ConnectionClosed`].
     pub async fn connect(host: &str, port: u16, token: &str) -> Result<Self> {
-        let stream = connect_tls(host, port).await?;
-        Self::connect_stream(stream, token).await
+        Self::connect_with_timeout(host, port, token, DEFAULT_CONNECT_TIMEOUT).await
+    }
+
+    /// Connects over TLS to `host:port`, sends `MdLogon (1)` with `token`, and waits
+    /// for `MdLogonAck (2)`, enforcing a single overall `timeout` across TCP connect,
+    /// TLS handshake, and market-data logon.
+    ///
+    /// On timeout, the underlying socket is dropped immediately and [`Error::ConnectTimeout`]
+    /// is returned.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidConfig`] if `timeout` is zero, [`Error::ConnectTimeout`] if
+    /// the connection or logon does not complete within `timeout`, or [`Error::Io`],
+    /// [`Error::Tls`], [`Error::SbeCodec`], [`Error::SbeMdReject`], or
+    /// [`Error::ConnectionClosed`].
+    pub async fn connect_with_timeout(
+        host: &str,
+        port: u16,
+        token: &str,
+        timeout: Duration,
+    ) -> Result<Self> {
+        if timeout.is_zero() {
+            return Err(Error::InvalidConfig(
+                "connect timeout must be greater than zero".to_owned(),
+            ));
+        }
+        let deadline = Instant::now() + timeout;
+        let stream = connect_tls_with_deadline(host, port, deadline, timeout).await?;
+        Self::connect_stream_with_deadline(stream, token, deadline, timeout).await
     }
 }
 
@@ -1113,14 +1149,33 @@ impl<S> SbeMdClient<S> {
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> SbeMdClient<S> {
-    async fn connect_stream(mut stream: S, token: &str) -> Result<Self> {
+    #[cfg(test)]
+    async fn connect_stream(stream: S, token: &str) -> Result<Self> {
+        let timeout = DEFAULT_CONNECT_TIMEOUT;
+        let deadline = Instant::now() + timeout;
+        Self::connect_stream_with_deadline(stream, token, deadline, timeout).await
+    }
+
+    async fn connect_stream_with_deadline(
+        mut stream: S,
+        token: &str,
+        deadline: Instant,
+        timeout: Duration,
+    ) -> Result<Self> {
         let logon = encode_md_logon(token)?;
         let framed = encode_md_frame(&logon)?;
-        stream.write_all(&framed).await?;
-        stream.flush().await?;
-
         let mut read_buf = BytesMut::with_capacity(8192);
-        let reply = read_md_frame(&mut stream, &mut read_buf).await?;
+        let reply = tokio::time::timeout_at(deadline, async {
+            stream.write_all(&framed).await?;
+            stream.flush().await?;
+            read_md_frame(&mut stream, &mut read_buf).await
+        })
+        .await
+        .map_err(|_| Error::ConnectTimeout {
+            timeout,
+            stage: "sbe-md-logon",
+        })??;
+
         match decode_md_message(&reply)? {
             SbeMdMessage::MdLogonAck(ack) => Ok(Self {
                 stream,
@@ -1910,6 +1965,143 @@ mod tests {
         assert!(matches!(msg, SbeMdMessage::Heartbeat { .. }));
 
         client.subscribe(4003, SbeScope::All, &[]).await.unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn md_connect_times_out_against_silent_tls_listener_and_closes_socket() {
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            loop {
+                match sock.read(&mut buf).await {
+                    Ok(0) => break,
+                    Ok(_) => continue,
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let timeout = Duration::from_millis(200);
+        let start = Instant::now();
+        let err = SbeMdClient::connect_with_timeout("127.0.0.1", addr.port(), "tok.test", timeout)
+            .await
+            .unwrap_err();
+        let elapsed = start.elapsed();
+
+        assert!(
+            matches!(
+                err,
+                Error::ConnectTimeout {
+                    timeout: t,
+                    stage: "tls",
+                } if t == timeout
+            ),
+            "expected ConnectTimeout(tls), got {err:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "expected connect timeout within 1s, took {elapsed:?}"
+        );
+        tokio::time::timeout(Duration::from_secs(1), server)
+            .await
+            .expect("client must close socket on connect timeout")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn md_logon_times_out_when_server_silent_and_closes_socket() {
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = BytesMut::with_capacity(512);
+            let _ = read_md_frame(&mut sock, &mut buf).await.unwrap();
+            // Stay silent; expect client to close socket.
+            let mut tail = [0u8; 64];
+            let n = sock.read(&mut tail).await.unwrap();
+            assert_eq!(n, 0, "expected client to close socket on md-logon timeout");
+        });
+
+        let timeout = Duration::from_millis(180);
+        let stream = TcpStream::connect(addr).await.unwrap();
+        let start = Instant::now();
+        let err = SbeMdClient::connect_stream_with_deadline(
+            stream,
+            "tok.test",
+            Instant::now() + timeout,
+            timeout,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                Error::ConnectTimeout {
+                    timeout: t,
+                    stage: "sbe-md-logon",
+                } if t == timeout
+            ),
+            "expected ConnectTimeout(sbe-md-logon), got {err:?}"
+        );
+        assert!(start.elapsed() < Duration::from_secs(1));
+        tokio::time::timeout(Duration::from_secs(1), server)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn md_connect_with_timeout_preserves_liveness_after_logon() {
+        use std::sync::Arc;
+        use tokio::net::TcpListener;
+        use tokio::sync::Notify;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hold = Arc::new(Notify::new());
+        let server_hold = Arc::clone(&hold);
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = BytesMut::with_capacity(512);
+            let _ = read_md_frame(&mut sock, &mut buf).await.unwrap();
+            let ack = encode_md_frame(&encode_test_logon_ack_with_hb(50)).unwrap();
+            sock.write_all(&ack).await.unwrap();
+            sock.flush().await.unwrap();
+            server_hold.notified().await;
+            drop(sock);
+        });
+
+        let stream = TcpStream::connect(addr).await.unwrap();
+        let connect_timeout = Duration::from_millis(500);
+        let mut client = SbeMdClient::connect_stream_with_deadline(
+            stream,
+            "tok.test",
+            Instant::now() + connect_timeout,
+            connect_timeout,
+        )
+        .await
+        .unwrap();
+        assert_eq!(client.liveness_timeout(), Duration::from_millis(150));
+
+        let err = tokio::time::timeout(Duration::from_secs(1), client.next_message())
+            .await
+            .expect("liveness timeout must fire")
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::HeartbeatTimeout { limit_ms: 150 }),
+            "expected HeartbeatTimeout(150), got {err:?}"
+        );
+        hold.notify_one();
         server.await.unwrap();
     }
 }

@@ -22,9 +22,9 @@ use crate::sbe::fixp::{
     FixpMessage, FlowType, establishment_reject_code_name, negotiation_reject_code_name,
 };
 use crate::types::{
-    CashQuanta, CodMode, Dec128, ExecInst, Lots, MassCancelScope, MassCancelSide, OrderLookupBy,
-    OrderType, PositionSide, Side, SignedLots, Ticks, Tif, TriggerOp, TriggerSource, connect_tls,
-    read_frame_with_liveness,
+    CashQuanta, CodMode, DEFAULT_CONNECT_TIMEOUT, Dec128, ExecInst, Lots, MassCancelScope,
+    MassCancelSide, OrderLookupBy, OrderType, PositionSide, Side, SignedLots, Ticks, Tif,
+    TriggerOp, TriggerSource, connect_tls_with_deadline, read_frame_with_liveness,
 };
 
 /// Common 33-byte report header (`RPT_HDR`) present on account reports.
@@ -1289,10 +1289,15 @@ impl SbeOeClient<TlsStream<TcpStream>> {
     /// Connects over TLS to `host:port`, executes the full FIXP `Negotiate -> Establish`
     /// handshake using embedded SBE `Credentials (100)`, and returns an established client.
     ///
+    /// Enforces [`DEFAULT_CONNECT_TIMEOUT`] (10 seconds) across the entire TCP connect,
+    /// TLS handshake, and FIXP `Negotiate -> Establish` sequence. Use
+    /// [`Self::connect_with_timeout`] to configure a custom deadline.
+    ///
     /// # Errors
     ///
-    /// Returns [`Error::Io`], [`Error::Tls`], [`Error::SbeCodec`], [`Error::FixpReject`],
-    /// or [`Error::ConnectionClosed`].
+    /// Returns [`Error::ConnectTimeout`] if the connection or handshake exceeds
+    /// [`DEFAULT_CONNECT_TIMEOUT`], or [`Error::Io`], [`Error::Tls`], [`Error::SbeCodec`],
+    /// [`Error::FixpReject`], or [`Error::ConnectionClosed`].
     pub async fn connect(
         host: &str,
         port: u16,
@@ -1301,8 +1306,59 @@ impl SbeOeClient<TlsStream<TcpStream>> {
         cod: CodMode,
         keepalive_ms: u32,
     ) -> Result<Self> {
-        let stream = connect_tls(host, port).await?;
-        Self::connect_stream(stream, account_id, token, cod, keepalive_ms).await
+        Self::connect_with_timeout(
+            host,
+            port,
+            account_id,
+            token,
+            cod,
+            keepalive_ms,
+            DEFAULT_CONNECT_TIMEOUT,
+        )
+        .await
+    }
+
+    /// Connects over TLS to `host:port`, executes the full FIXP `Negotiate -> Establish`
+    /// handshake using embedded SBE `Credentials (100)`, and returns an established client,
+    /// enforcing a single overall `timeout` across TCP connect, TLS handshake, and FIXP
+    /// negotiation/establishment.
+    ///
+    /// On timeout, the underlying socket is dropped immediately and [`Error::ConnectTimeout`]
+    /// is returned.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidConfig`] if `timeout` is zero, [`Error::ConnectTimeout`] if
+    /// the connection or handshake does not complete within `timeout`, or [`Error::Io`],
+    /// [`Error::Tls`], [`Error::SbeCodec`], [`Error::FixpReject`], or
+    /// [`Error::ConnectionClosed`].
+    #[allow(clippy::too_many_arguments)]
+    pub async fn connect_with_timeout(
+        host: &str,
+        port: u16,
+        account_id: u32,
+        token: &str,
+        cod: CodMode,
+        keepalive_ms: u32,
+        timeout: Duration,
+    ) -> Result<Self> {
+        if timeout.is_zero() {
+            return Err(Error::InvalidConfig(
+                "connect timeout must be greater than zero".to_owned(),
+            ));
+        }
+        let deadline = Instant::now() + timeout;
+        let stream = connect_tls_with_deadline(host, port, deadline, timeout).await?;
+        Self::connect_stream_with_deadline(
+            stream,
+            account_id,
+            token,
+            cod,
+            keepalive_ms,
+            deadline,
+            timeout,
+        )
+        .await
     }
 }
 
@@ -1339,12 +1395,36 @@ impl<S> SbeOeClient<S> {
 }
 
 impl<S: AsyncRead + AsyncWrite + Unpin> SbeOeClient<S> {
+    #[cfg(test)]
     async fn connect_stream(
+        stream: S,
+        account_id: u32,
+        token: &str,
+        cod: CodMode,
+        keepalive_ms: u32,
+    ) -> Result<Self> {
+        let timeout = DEFAULT_CONNECT_TIMEOUT;
+        let deadline = Instant::now() + timeout;
+        Self::connect_stream_with_deadline(
+            stream,
+            account_id,
+            token,
+            cod,
+            keepalive_ms,
+            deadline,
+            timeout,
+        )
+        .await
+    }
+
+    async fn connect_stream_with_deadline(
         mut stream: S,
         account_id: u32,
         token: &str,
         cod: CodMode,
         keepalive_ms: u32,
+        deadline: Instant,
+        timeout: Duration,
     ) -> Result<Self> {
         let now_ns = unix_nanos_now();
         let session_id = derive_session_id(account_id, now_ns);
@@ -1358,9 +1438,17 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SbeOeClient<S> {
             client_flow: FlowType::Idempotent.to_wire(),
             credentials: creds.clone(),
         };
-        send_sofh(&mut stream, &negotiate.encode()?).await?;
+        let negotiate_bytes = negotiate.encode()?;
+        let neg_reply = tokio::time::timeout_at(deadline, async {
+            send_sofh(&mut stream, &negotiate_bytes).await?;
+            read_sofh(&mut stream, &mut read_buf).await
+        })
+        .await
+        .map_err(|_| Error::ConnectTimeout {
+            timeout,
+            stage: "fixp-negotiate",
+        })??;
 
-        let neg_reply = read_sofh(&mut stream, &mut read_buf).await?;
         match FixpMessage::decode(&neg_reply)? {
             FixpMessage::NegotiationResponse { .. } => {}
             FixpMessage::NegotiationReject { code, reason, .. } => {
@@ -1386,9 +1474,17 @@ impl<S: AsyncRead + AsyncWrite + Unpin> SbeOeClient<S> {
             next_seq_no: 1,
             credentials: creds,
         };
-        send_sofh(&mut stream, &establish.encode()?).await?;
+        let establish_bytes = establish.encode()?;
+        let est_reply = tokio::time::timeout_at(deadline, async {
+            send_sofh(&mut stream, &establish_bytes).await?;
+            read_sofh(&mut stream, &mut read_buf).await
+        })
+        .await
+        .map_err(|_| Error::ConnectTimeout {
+            timeout,
+            stage: "fixp-establish",
+        })??;
 
-        let est_reply = read_sofh(&mut stream, &mut read_buf).await?;
         match FixpMessage::decode(&est_reply)? {
             FixpMessage::EstablishmentAck {
                 keepalive_interval, ..
@@ -3072,6 +3168,214 @@ mod tests {
             )
             .await
             .unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn oe_connect_times_out_against_silent_tls_listener_and_closes_socket() {
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            // Drain TLS ClientHello without replying; client must time out and close socket.
+            let mut buf = [0u8; 4096];
+            loop {
+                match sock.read(&mut buf).await {
+                    Ok(0) => break,
+                    Ok(_) => continue,
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let timeout = Duration::from_millis(200);
+        let start = Instant::now();
+        let err = SbeOeClient::connect_with_timeout(
+            "127.0.0.1",
+            addr.port(),
+            42,
+            "tok.test",
+            CodMode::On,
+            5_000,
+            timeout,
+        )
+        .await
+        .unwrap_err();
+        let elapsed = start.elapsed();
+
+        assert!(
+            matches!(
+                err,
+                Error::ConnectTimeout {
+                    timeout: t,
+                    stage: "tls",
+                } if t == timeout
+            ),
+            "expected ConnectTimeout(tls), got {err:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "expected connect timeout within 1s, took {elapsed:?}"
+        );
+        tokio::time::timeout(Duration::from_secs(1), server)
+            .await
+            .expect("client must close socket on connect timeout")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn oe_handshake_times_out_when_server_silent_during_negotiate_and_establish() {
+        use tokio::net::TcpListener;
+
+        // 1. Silent during Negotiate
+        let listener1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr1 = listener1.local_addr().unwrap();
+        let server1 = tokio::spawn(async move {
+            let (mut sock, _) = listener1.accept().await.unwrap();
+            let mut buf = BytesMut::with_capacity(512);
+            let _ = read_sofh(&mut sock, &mut buf).await.unwrap();
+            // Stay silent; expect client to close socket.
+            let mut tail = [0u8; 64];
+            let n = sock.read(&mut tail).await.unwrap();
+            assert_eq!(n, 0, "expected client to close socket on negotiate timeout");
+        });
+
+        let timeout = Duration::from_millis(180);
+        let stream1 = TcpStream::connect(addr1).await.unwrap();
+        let start = Instant::now();
+        let err1 = SbeOeClient::connect_stream_with_deadline(
+            stream1,
+            42,
+            "tok.test",
+            CodMode::On,
+            5_000,
+            Instant::now() + timeout,
+            timeout,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(
+                err1,
+                Error::ConnectTimeout {
+                    timeout: t,
+                    stage: "fixp-negotiate",
+                } if t == timeout
+            ),
+            "expected ConnectTimeout(fixp-negotiate), got {err1:?}"
+        );
+        assert!(start.elapsed() < Duration::from_secs(1));
+        tokio::time::timeout(Duration::from_secs(1), server1)
+            .await
+            .unwrap()
+            .unwrap();
+
+        // 2. Replies to Negotiate, then silent during Establish
+        let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let server2 = tokio::spawn(async move {
+            let (mut sock, _) = listener2.accept().await.unwrap();
+            let mut buf = BytesMut::with_capacity(512);
+            let neg_raw = read_sofh(&mut sock, &mut buf).await.unwrap();
+            let FixpMessage::Negotiate {
+                session_id,
+                timestamp,
+                ..
+            } = FixpMessage::decode(&neg_raw).unwrap()
+            else {
+                panic!("expected Negotiate");
+            };
+            let neg_resp = FixpMessage::NegotiationResponse {
+                session_id,
+                request_timestamp: timestamp,
+                server_flow: FlowType::Idempotent.to_wire(),
+                credentials: Vec::new(),
+            };
+            send_sofh(&mut sock, &neg_resp.encode().unwrap())
+                .await
+                .unwrap();
+            let _ = read_sofh(&mut sock, &mut buf).await.unwrap();
+            // Stay silent; expect client to close socket.
+            let mut tail = [0u8; 64];
+            let n = sock.read(&mut tail).await.unwrap();
+            assert_eq!(n, 0, "expected client to close socket on establish timeout");
+        });
+
+        let stream2 = TcpStream::connect(addr2).await.unwrap();
+        let start = Instant::now();
+        let err2 = SbeOeClient::connect_stream_with_deadline(
+            stream2,
+            42,
+            "tok.test",
+            CodMode::On,
+            5_000,
+            Instant::now() + timeout,
+            timeout,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(
+                err2,
+                Error::ConnectTimeout {
+                    timeout: t,
+                    stage: "fixp-establish",
+                } if t == timeout
+            ),
+            "expected ConnectTimeout(fixp-establish), got {err2:?}"
+        );
+        assert!(start.elapsed() < Duration::from_secs(1));
+        tokio::time::timeout(Duration::from_secs(1), server2)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn oe_connect_with_timeout_preserves_liveness_after_handshake() {
+        use std::sync::Arc;
+        use tokio::net::TcpListener;
+        use tokio::sync::Notify;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hold = Arc::new(Notify::new());
+        let server_hold = Arc::clone(&hold);
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let _ = complete_test_oe_handshake(&mut sock).await;
+            server_hold.notified().await;
+            drop(sock);
+        });
+
+        let stream = TcpStream::connect(addr).await.unwrap();
+        let connect_timeout = Duration::from_millis(500);
+        let mut client = SbeOeClient::connect_stream_with_deadline(
+            stream,
+            42,
+            "tok.test",
+            CodMode::On,
+            50,
+            Instant::now() + connect_timeout,
+            connect_timeout,
+        )
+        .await
+        .unwrap();
+        assert_eq!(client.liveness_timeout(), Duration::from_millis(150));
+
+        let err = tokio::time::timeout(Duration::from_secs(1), client.next_message())
+            .await
+            .expect("liveness timeout must fire")
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::HeartbeatTimeout { limit_ms: 150 }),
+            "expected HeartbeatTimeout(150), got {err:?}"
+        );
+        hold.notify_one();
         server.await.unwrap();
     }
 }
