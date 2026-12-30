@@ -89,6 +89,7 @@ fn ws_handshake_error(payload: &Value) -> Error {
         reason,
         text,
         sub_code: None,
+        retry_after: None,
     }
 }
 
@@ -2738,11 +2739,13 @@ mod tests {
                 reason,
                 text,
                 sub_code,
+                retry_after,
             } => {
                 assert_eq!(status, 401);
                 assert_eq!(reason, "NotAuthorized");
                 assert_eq!(text, None);
                 assert_eq!(sub_code, None);
+                assert_eq!(retry_after, None);
             }
             other => panic!("expected Error::Api, got {other:?}"),
         }
@@ -2759,11 +2762,13 @@ mod tests {
                 reason,
                 text,
                 sub_code,
+                retry_after,
             } => {
                 assert_eq!(status, 401);
                 assert_eq!(reason, "NotAuthorized:expired");
                 assert_eq!(text, None);
                 assert_eq!(sub_code, None);
+                assert_eq!(retry_after, None);
             }
             other => panic!("expected Error::Api, got {other:?}"),
         }
@@ -2778,11 +2783,13 @@ mod tests {
                 reason,
                 text,
                 sub_code,
+                retry_after,
             } => {
                 assert_eq!(status, 0);
                 assert_eq!(reason, "RateLimited");
                 assert_eq!(text, None);
                 assert_eq!(sub_code, None);
+                assert_eq!(retry_after, None);
             }
             other => panic!("expected Error::Api, got {other:?}"),
         }
@@ -2800,11 +2807,13 @@ mod tests {
                 reason,
                 text,
                 sub_code,
+                retry_after,
             } => {
                 assert_eq!(status, 0);
                 assert_eq!(reason, "BadRequest");
                 assert_eq!(text.as_deref(), Some("param: protocol, detail: expected 1"));
                 assert_eq!(sub_code, None);
+                assert_eq!(retry_after, None);
             }
             other => panic!("expected Error::Api, got {other:?}"),
         }
