@@ -313,6 +313,8 @@ async fn main() -> xynthex_rs::Result<()> {
 
 ### 1. REST API (`RestClient`)
 
+When the REST gateway answers `429 Too Many Requests` with a whole-second `Retry-After` header (for example `Retry-After: 7`), `RestClient` exposes the parsed delay on `Error::Api { status: 429, retry_after: Some(7), .. }` across both read and order-entry routes; `retry_after` is `None` when the header is absent, non-integer, or the HTTP status is not `429`.
+
 ```rust,no_run
 use xynthex_rs::rest::{CandleQuery, NewOrderBody, PositionsQuery, ReplaceBody, RestClient};
 use xynthex_rs::types::{DEFAULT_REST_ORIGIN, Lots, OrderType, Side, Ticks, Tif};

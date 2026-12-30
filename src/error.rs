@@ -38,6 +38,10 @@ pub enum Error {
         text: Option<String>,
         /// Optional numeric book rejection sub-code (for example from `reports[0].subCode`).
         sub_code: Option<u16>,
+        /// Optional `Retry-After` delay in seconds parsed from a REST `429 Too Many Requests`
+        /// response header. Always `None` for non-`429` HTTP responses, WebSocket errors, or
+        /// when the header is absent or not a whole non-negative integer.
+        retry_after: Option<u64>,
     },
 
     /// HTTP error response returned by the Xynthex account and auth API (`/auth/*`).

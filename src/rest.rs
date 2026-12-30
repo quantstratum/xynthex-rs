@@ -5,7 +5,8 @@
 use std::fmt;
 use std::time::Duration;
 
-use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
+use reqwest::StatusCode;
+use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue, RETRY_AFTER};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -1988,6 +1989,21 @@ impl RestClient {
 
     async fn parse_response<T: serde::de::DeserializeOwned>(resp: reqwest::Response) -> Result<T> {
         let status = resp.status();
+        let retry_after = if status == StatusCode::TOO_MANY_REQUESTS {
+            resp.headers()
+                .get(RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| {
+                    let trimmed = s.trim();
+                    if !trimmed.is_empty() && trimmed.bytes().all(|b| b.is_ascii_digit()) {
+                        trimmed.parse::<u64>().ok()
+                    } else {
+                        None
+                    }
+                })
+        } else {
+            None
+        };
         let body = resp.text().await?;
         if !status.is_success() {
             let (reason, text, sub_code) = match serde_json::from_str::<ApiErrorBody>(&body) {
@@ -2011,6 +2027,7 @@ impl RestClient {
                 reason,
                 text,
                 sub_code,
+                retry_after,
             });
         }
         let parsed = serde_json::from_str::<T>(&body)?;
@@ -2073,8 +2090,9 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
-    async fn spawn_mock_http(
+    async fn spawn_mock_http_with_headers(
         status_line: &'static str,
+        extra_headers: &'static str,
         body: &'static str,
     ) -> (String, tokio::task::JoinHandle<String>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2085,7 +2103,7 @@ mod tests {
             let n = socket.read(&mut buf).await.unwrap();
             let req = String::from_utf8_lossy(&buf[..n]).into_owned();
             let resp = format!(
-                "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                "HTTP/1.1 {status_line}\r\nContent-Type: application/json\r\n{extra_headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
             );
             socket.write_all(resp.as_bytes()).await.unwrap();
@@ -2093,6 +2111,13 @@ mod tests {
             req
         });
         (format!("http://{addr}"), handle)
+    }
+
+    async fn spawn_mock_http(
+        status_line: &'static str,
+        body: &'static str,
+    ) -> (String, tokio::task::JoinHandle<String>) {
+        spawn_mock_http_with_headers(status_line, "", body).await
     }
 
     #[tokio::test]
@@ -2140,11 +2165,13 @@ mod tests {
                 reason,
                 text,
                 sub_code,
+                retry_after,
             } => {
                 assert_eq!(*status, 401);
                 assert_eq!(reason, "NotAuthorized");
                 assert!(text.is_none());
                 assert!(sub_code.is_none());
+                assert!(retry_after.is_none());
             }
             other => panic!("expected Error::Api, got {other:?}"),
         }
@@ -2264,6 +2291,7 @@ mod tests {
                 ref reason,
                 text: None,
                 sub_code: None,
+                retry_after: None,
             } if reason == "PostOnlyWouldCross"
         ));
 
@@ -2931,11 +2959,13 @@ mod tests {
                 reason,
                 text,
                 sub_code,
+                retry_after,
             } => {
                 assert_eq!(*status, 422);
                 assert_eq!(reason, "BookRefused");
                 assert_eq!(text.as_deref(), Some("InsufficientLiquidity"));
                 assert_eq!(*sub_code, Some(13));
+                assert_eq!(*retry_after, None);
             }
             other => panic!("expected Error::Api, got {other:?}"),
         }
@@ -2956,11 +2986,13 @@ mod tests {
                 reason,
                 text,
                 sub_code,
+                retry_after,
             } => {
                 assert_eq!(*status, 422);
                 assert_eq!(reason, "BookRefused");
                 assert_eq!(text.as_deref(), Some("SelfTradePrevention"));
                 assert_eq!(*sub_code, Some(14));
+                assert_eq!(*retry_after, None);
             }
             other => panic!("expected Error::Api, got {other:?}"),
         }
@@ -2981,11 +3013,13 @@ mod tests {
                 reason,
                 text,
                 sub_code,
+                retry_after,
             } => {
                 assert_eq!(*status, 400);
                 assert_eq!(reason, "InvalidOrder");
                 assert!(text.is_none());
                 assert!(sub_code.is_none());
+                assert!(retry_after.is_none());
             }
             other => panic!("expected Error::Api, got {other:?}"),
         }
@@ -3275,5 +3309,161 @@ mod tests {
         let req_l2 = handle.await.unwrap();
         assert!(req_l2.starts_with("GET /api/v1/book/42 HTTP/1.1"));
         assert_eq!(book_l2.book.levels[0].orders, None);
+    }
+
+    #[tokio::test]
+    async fn rest_429_preserves_retry_after_on_read_and_order_routes() {
+        let rate_limited_body = r#"{"reason":"RateLimited"}"#;
+        let sample_order = NewOrderBody {
+            cl_ord_id: 9001,
+            instrument: Some(1),
+            symbol: None,
+            side: Side::Buy,
+            qty: Lots(5),
+            ord_type: OrderType::Limit,
+            price: Some(Ticks(10_000)),
+            tif: Some(Tif::Gtc),
+            post_only: false,
+            reduce_only: false,
+            position_side: None,
+            display_qty: None,
+        };
+
+        // 1. 429 with Retry-After: 7 on a read request (GET /api/v1/run)
+        let (base, handle) = spawn_mock_http_with_headers(
+            "429 Too Many Requests",
+            "Retry-After: 7\r\n",
+            rate_limited_body,
+        )
+        .await;
+        let client = RestClient::new(base, Some("tok")).unwrap();
+        let err = client.run().await.unwrap_err();
+        let req = handle.await.unwrap();
+        assert!(req.starts_with("GET /api/v1/run HTTP/1.1"));
+        match err {
+            Error::Api {
+                status,
+                reason,
+                retry_after,
+                ..
+            } => {
+                assert_eq!(status, 429);
+                assert_eq!(reason, "RateLimited");
+                assert_eq!(retry_after, Some(7));
+            }
+            other => panic!("expected Error::Api, got {other:?}"),
+        }
+
+        // 2. 429 with Retry-After: 7 on an order write request (POST /api/v1/orders)
+        let (base, handle) = spawn_mock_http_with_headers(
+            "429 Too Many Requests",
+            "Retry-After: 7\r\n",
+            rate_limited_body,
+        )
+        .await;
+        let client = RestClient::new(base, Some("tok")).unwrap();
+        let err = client.place_order(&sample_order).await.unwrap_err();
+        let req = handle.await.unwrap();
+        assert!(req.starts_with("POST /api/v1/orders HTTP/1.1"));
+        match err {
+            Error::Api {
+                status,
+                reason,
+                retry_after,
+                ..
+            } => {
+                assert_eq!(status, 429);
+                assert_eq!(reason, "RateLimited");
+                assert_eq!(retry_after, Some(7));
+            }
+            other => panic!("expected Error::Api, got {other:?}"),
+        }
+
+        // 3. 429 without Retry-After header -> retry_after: None
+        let (base, _) = spawn_mock_http("429 Too Many Requests", rate_limited_body).await;
+        let client = RestClient::new(base, Some("tok")).unwrap();
+        let err = client.run().await.unwrap_err();
+        match err {
+            Error::Api {
+                status,
+                reason,
+                retry_after,
+                ..
+            } => {
+                assert_eq!(status, 429);
+                assert_eq!(reason, "RateLimited");
+                assert_eq!(retry_after, None);
+            }
+            other => panic!("expected Error::Api, got {other:?}"),
+        }
+
+        // 4. 429 with non-integer Retry-After (HTTP-date, float, negative, non-numeric, plus sign)
+        for bad_header in [
+            "Retry-After: Wed, 21 Oct 2015 07:28:00 GMT\r\n",
+            "Retry-After: 1.5\r\n",
+            "Retry-After: -3\r\n",
+            "Retry-After: abc\r\n",
+            "Retry-After: +7\r\n",
+        ] {
+            let (base, _) = spawn_mock_http_with_headers(
+                "429 Too Many Requests",
+                bad_header,
+                rate_limited_body,
+            )
+            .await;
+            let client = RestClient::new(base, Some("tok")).unwrap();
+            let err = client.run().await.unwrap_err();
+            match err {
+                Error::Api {
+                    status,
+                    retry_after,
+                    ..
+                } => {
+                    assert_eq!(status, 429);
+                    assert_eq!(retry_after, None, "header {bad_header:?} should yield None");
+                }
+                other => panic!("expected Error::Api, got {other:?}"),
+            }
+        }
+
+        // 5. Non-429 error status (503 with Retry-After: 7, and 400) -> retry_after: None
+        let (base, _) = spawn_mock_http_with_headers(
+            "503 Service Unavailable",
+            "Retry-After: 7\r\n",
+            r#"{"reason":"IngressFull:hub"}"#,
+        )
+        .await;
+        let client = RestClient::new(base, Some("tok")).unwrap();
+        let err = client.run().await.unwrap_err();
+        match err {
+            Error::Api {
+                status,
+                reason,
+                retry_after,
+                ..
+            } => {
+                assert_eq!(status, 503);
+                assert_eq!(reason, "IngressFull:hub");
+                assert_eq!(retry_after, None);
+            }
+            other => panic!("expected Error::Api, got {other:?}"),
+        }
+
+        let (base, _) = spawn_mock_http("400 Bad Request", r#"{"reason":"InvalidOrder"}"#).await;
+        let client = RestClient::new(base, Some("tok")).unwrap();
+        let err = client.place_order(&sample_order).await.unwrap_err();
+        match err {
+            Error::Api {
+                status,
+                reason,
+                retry_after,
+                ..
+            } => {
+                assert_eq!(status, 400);
+                assert_eq!(reason, "InvalidOrder");
+                assert_eq!(retry_after, None);
+            }
+            other => panic!("expected Error::Api, got {other:?}"),
+        }
     }
 }

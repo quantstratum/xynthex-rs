@@ -72,6 +72,7 @@ async fn error_api_matches_with_dot_dot_and_exposes_text_and_sub_code() {
             reason,
             text,
             sub_code,
+            retry_after,
             ..
         } => {
             assert_eq!(status, 422);
@@ -81,6 +82,31 @@ async fn error_api_matches_with_dot_dot_and_exposes_text_and_sub_code() {
                 Some("post-only order would cross the book")
             );
             assert_eq!(sub_code, Some(32));
+            assert_eq!(retry_after, None);
+        }
+        other => panic!("expected Error::Api, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn error_api_429_matches_with_dot_dot_and_exposes_retry_after() {
+    let body = json!({ "reason": "RateLimited" }).to_string();
+    let (base, handle) =
+        spawn_single_http_response("429 Too Many Requests", "Retry-After: 7\r\n", body).await;
+    let client = RestClient::new(base, Some("tok")).unwrap();
+    let err = client.run().await.unwrap_err();
+    handle.await.unwrap();
+
+    match err {
+        Error::Api {
+            status,
+            reason,
+            retry_after,
+            ..
+        } => {
+            assert_eq!(status, 429);
+            assert_eq!(reason, "RateLimited");
+            assert_eq!(retry_after, Some(7));
         }
         other => panic!("expected Error::Api, got {other:?}"),
     }
