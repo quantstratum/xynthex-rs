@@ -362,3 +362,38 @@ async fn ws_connection_closed_matches_without_fields_and_exposes_close_reason() 
     assert_eq!(code, 4003);
     assert_eq!(reason, "NotAuthorized:expired");
 }
+
+#[tokio::test]
+async fn error_connect_timeout_matches_with_dot_dot_and_default_is_10s() {
+    use std::time::Duration;
+    use xynthex_rs::DEFAULT_CONNECT_TIMEOUT;
+    use xynthex_rs::ws::WsClient;
+
+    assert_eq!(DEFAULT_CONNECT_TIMEOUT, Duration::from_secs(10));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let _server = tokio::spawn(async move {
+        let (_sock, _) = listener.accept().await.unwrap();
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    });
+
+    let url = format!("ws://{addr}/ws");
+    let err = WsClient::connect_with_timeout(&url, "tok.test", Duration::from_millis(150))
+        .await
+        .unwrap_err();
+
+    match err {
+        Error::ConnectTimeout { timeout, stage, .. } => {
+            assert_eq!(timeout, Duration::from_millis(150));
+            assert_eq!(stage, "ws-upgrade");
+        }
+        other => panic!("expected Error::ConnectTimeout, got {other:?}"),
+    }
+
+    // Zero timeout is rejected immediately as InvalidConfig.
+    let zero_err = WsClient::connect_with_timeout(&url, "tok.test", Duration::ZERO)
+        .await
+        .unwrap_err();
+    assert!(matches!(zero_err, Error::InvalidConfig(_)));
+}

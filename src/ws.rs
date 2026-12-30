@@ -16,6 +16,7 @@ use serde_json::Value;
 use tokio::net::TcpStream;
 use tokio::sync::{Mutex, Notify};
 use tokio::task::JoinHandle;
+use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::error::ProtocolError;
 use tokio_tungstenite::tungstenite::{Error as TungsteniteError, Message};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async};
@@ -26,8 +27,8 @@ use crate::rest::{
     PositionView, SettledRow, UnderlyingGreeks,
 };
 use crate::types::{
-    CashQuanta, CodMode, Lots, OrderLookupBy, OrderType, PositionMode, PositionModeRejectReason,
-    PositionSide, Side, Ticks, Tif, TriggerOp, TriggerSource, str_num,
+    CashQuanta, CodMode, DEFAULT_CONNECT_TIMEOUT, Lots, OrderLookupBy, OrderType, PositionMode,
+    PositionModeRejectReason, PositionSide, Side, Ticks, Tif, TriggerOp, TriggerSource, str_num,
 };
 
 /// WebSocket protocol version sent in `hello`.
@@ -1253,34 +1254,66 @@ impl WsClient {
     /// Connects to `url` (e.g. `"wss://xynthex.quantstratum.com/ws"`), sends the
     /// `hello` handshake with `token`, and waits for the `welcome` frame.
     ///
-    /// Uses [`DEFAULT_WS_MAX_QUEUE`] as the unread message queue limit. Use
-    /// [`Self::connect_with_max_queue`] to configure a custom limit.
+    /// Uses [`DEFAULT_WS_MAX_QUEUE`] as the unread message queue limit and
+    /// [`DEFAULT_CONNECT_TIMEOUT`] (10 seconds) as the overall deadline across
+    /// TCP connect, TLS handshake, HTTP `101 Switching Protocols` upgrade, and the
+    /// `hello -> welcome` exchange. Use [`Self::connect_with_timeout`],
+    /// [`Self::connect_with_max_queue`], or [`Self::connect_with_max_queue_and_timeout`]
+    /// to customize these limits.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::WebSocket`], [`Error::Json`], [`Error::ConnectionClosed`],
-    /// [`Error::SlowConsumer`], or [`Error::Api`] if the server responds with an
-    /// `error` frame before `welcome`. For handshake `error` frames, `reason`
-    /// holds the server's plain-text reason string (for example `"NotAuthorized"`
-    /// or `"NotAuthorized:expired"`), `status` is `401` for `"NotAuthorized"`
-    /// (including `"NotAuthorized:*"` variants) and `0` for other WebSocket
-    /// errors where the server sent no HTTP status, and any extra `detail` or
-    /// `param` field is preserved in `text`.
+    /// Returns [`Error::ConnectTimeout`] if the connection, upgrade, or `welcome`
+    /// handshake exceeds [`DEFAULT_CONNECT_TIMEOUT`], or [`Error::WebSocket`],
+    /// [`Error::Json`], [`Error::ConnectionClosed`], [`Error::SlowConsumer`], or
+    /// [`Error::Api`] if the server responds with an `error` frame before `welcome`.
+    /// For handshake `error` frames, `reason` holds the server's plain-text reason
+    /// string (for example `"NotAuthorized"` or `"NotAuthorized:expired"`), `status`
+    /// is `401` for `"NotAuthorized"` (including `"NotAuthorized:*"` variants) and `0`
+    /// for other WebSocket errors where the server sent no HTTP status, and any extra
+    /// `detail` or `param` field is preserved in `text`.
     pub async fn connect(url: &str, token: &str) -> Result<Self> {
-        Self::connect_with_max_queue(url, token, DEFAULT_WS_MAX_QUEUE).await
+        Self::connect_with_max_queue_and_timeout(
+            url,
+            token,
+            DEFAULT_WS_MAX_QUEUE,
+            DEFAULT_CONNECT_TIMEOUT,
+        )
+        .await
+    }
+
+    /// Connects to `url` with a custom overall handshake `timeout`, sends the
+    /// `hello` handshake with `token`, and waits for the `welcome` frame.
+    ///
+    /// Uses [`DEFAULT_WS_MAX_QUEUE`] as the unread message queue limit. The single
+    /// `timeout` deadline bounds TCP connect, TLS handshake, HTTP `101` upgrade,
+    /// and waiting for the `welcome` frame. On timeout, the socket is dropped
+    /// immediately and [`Error::ConnectTimeout`] is returned.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidConfig`] if `timeout` is zero, [`Error::ConnectTimeout`]
+    /// if the connection or handshake does not complete within `timeout`, or
+    /// [`Error::WebSocket`], [`Error::Json`], [`Error::ConnectionClosed`], or
+    /// [`Error::Api`].
+    pub async fn connect_with_timeout(url: &str, token: &str, timeout: Duration) -> Result<Self> {
+        Self::connect_with_max_queue_and_timeout(url, token, DEFAULT_WS_MAX_QUEUE, timeout).await
     }
 
     /// Connects to `url` with a custom unread message queue limit `max_queue`,
     /// sends the `hello` handshake with `token`, and waits for the `welcome` frame.
     ///
-    /// If the number of unread incoming frames reaches `max_queue` and another
-    /// frame arrives, `WsClient` clears the queue, closes the connection, and
-    /// returns [`Error::SlowConsumer`] on the next [`Self::next_message`] and on
-    /// every subsequent send.
+    /// Enforces [`DEFAULT_CONNECT_TIMEOUT`] (10 seconds) across TCP connect, TLS
+    /// handshake, HTTP `101` upgrade, and the `hello -> welcome` exchange. If the
+    /// number of unread incoming frames reaches `max_queue` and another frame
+    /// arrives, `WsClient` clears the queue, closes the connection, and returns
+    /// [`Error::SlowConsumer`] on the next [`Self::next_message`] and on every
+    /// subsequent send.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::InvalidConfig`] if `max_queue` is `0`, or
+    /// Returns [`Error::InvalidConfig`] if `max_queue` is `0`, [`Error::ConnectTimeout`]
+    /// if the connection or handshake exceeds [`DEFAULT_CONNECT_TIMEOUT`], or
     /// [`Error::WebSocket`], [`Error::Json`], [`Error::ConnectionClosed`],
     /// [`Error::SlowConsumer`], or [`Error::Api`] if the server responds with an
     /// `error` frame before `welcome`. For handshake `error` frames, `reason`
@@ -1289,20 +1322,109 @@ impl WsClient {
     /// other WebSocket errors where no HTTP status was sent, and any extra
     /// `detail` or `param` field is preserved in `text`.
     pub async fn connect_with_max_queue(url: &str, token: &str, max_queue: usize) -> Result<Self> {
+        Self::connect_with_max_queue_and_timeout(url, token, max_queue, DEFAULT_CONNECT_TIMEOUT)
+            .await
+    }
+
+    /// Connects to `url` with both a custom unread message queue limit `max_queue`
+    /// and a custom overall connect/handshake `timeout`.
+    ///
+    /// The single `timeout` deadline bounds TCP connect, TLS handshake, HTTP `101`
+    /// upgrade, sending `hello`, and receiving `welcome`. On timeout, the socket is
+    /// dropped immediately and [`Error::ConnectTimeout`] is returned.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidConfig`] if `max_queue` is `0` or `timeout` is zero,
+    /// [`Error::ConnectTimeout`] if the connection or handshake does not complete
+    /// within `timeout`, or [`Error::WebSocket`], [`Error::Json`],
+    /// [`Error::ConnectionClosed`], or [`Error::Api`].
+    pub async fn connect_with_max_queue_and_timeout(
+        url: &str,
+        token: &str,
+        max_queue: usize,
+        timeout: Duration,
+    ) -> Result<Self> {
         if max_queue == 0 {
             return Err(Error::InvalidConfig(
                 "websocket max_queue must be at least 1".to_owned(),
             ));
         }
+        if timeout.is_zero() {
+            return Err(Error::InvalidConfig(
+                "connect timeout must be greater than zero".to_owned(),
+            ));
+        }
 
-        let (ws_stream, _) = connect_async(url).await?;
+        let hello = ClientMessage::Hello {
+            protocol: WS_PROTOCOL_VERSION,
+            token: token.to_owned(),
+        };
+        let hello_text = serde_json::to_string(&hello)?;
+        if hello_text.len() > WS_MAX_MESSAGE_BYTES {
+            return Err(Error::InvalidConfig(format!(
+                "WebSocket message size {} bytes exceeds limit of {} bytes",
+                hello_text.len(),
+                WS_MAX_MESSAGE_BYTES
+            )));
+        }
+
+        let deadline = Instant::now() + timeout;
+
+        let (mut ws_stream, _) = tokio::time::timeout_at(deadline, connect_async(url))
+            .await
+            .map_err(|_| Error::ConnectTimeout {
+                timeout,
+                stage: "ws-upgrade",
+            })??;
+
+        let welcome = tokio::time::timeout_at(deadline, async {
+            ws_stream.send(Message::Text(hello_text.into())).await?;
+            loop {
+                match ws_stream.next().await {
+                    Some(Ok(Message::Text(text))) => {
+                        match serde_json::from_str::<ServerMessage>(text.as_str())? {
+                            ServerMessage::Welcome(w) => return Ok(w),
+                            ServerMessage::Error(e) => return Err(ws_handshake_error(&e)),
+                            other => {
+                                return Err(Error::InvalidConfig(format!(
+                                    "expected welcome frame after hello, got {other:?}"
+                                )));
+                            }
+                        }
+                    }
+                    Some(Ok(Message::Ping(payload))) => {
+                        ws_stream.send(Message::Pong(payload)).await?;
+                    }
+                    Some(Ok(Message::Pong(_) | Message::Frame(_))) => {}
+                    Some(Ok(Message::Close(_))) | None => return Err(Error::ConnectionClosed),
+                    Some(Ok(Message::Binary(_))) => {
+                        return Err(Error::InvalidConfig(
+                            "unexpected binary frame on json websocket".to_owned(),
+                        ));
+                    }
+                    Some(Err(
+                        TungsteniteError::ConnectionClosed
+                        | TungsteniteError::AlreadyClosed
+                        | TungsteniteError::Protocol(ProtocolError::ResetWithoutClosingHandshake),
+                    )) => return Err(Error::ConnectionClosed),
+                    Some(Err(err)) => return Err(Error::from(err)),
+                }
+            }
+        })
+        .await
+        .map_err(|_| Error::ConnectTimeout {
+            timeout,
+            stage: "ws-welcome",
+        })??;
+
+        let liveness_limit_ms = ws_liveness_limit_ms(&welcome);
         let (sink, mut stream) = ws_stream.split();
         let writer = Arc::new(Mutex::new(sink));
         let closed = Arc::new(AtomicBool::new(false));
         let slow_consumer = Arc::new(AtomicBool::new(false));
         let heartbeat_timeout_ms = Arc::new(AtomicU64::new(0));
         let close_info = Arc::new(std::sync::Mutex::new(None));
-        let default_liveness_ms = DEFAULT_WS_HEARTBEAT_MS.saturating_mul(WS_LIVENESS_MULTIPLIER);
         let queue = Arc::new(Mutex::new(QueueState {
             items: VecDeque::new(),
             closed: false,
@@ -1319,7 +1441,6 @@ impl WsClient {
         let reader_queue = Arc::clone(&queue);
         let reader_notify = Arc::clone(&notify);
         let reader_task = tokio::spawn(async move {
-            let mut liveness_limit_ms = default_liveness_ms;
             loop {
                 let next_item = match tokio::time::timeout(
                     Duration::from_millis(liveness_limit_ms),
@@ -1347,9 +1468,6 @@ impl WsClient {
                     Ok(Message::Text(text)) => {
                         let parsed = serde_json::from_str::<ServerMessage>(text.as_str())
                             .map_err(Error::from);
-                        if let Ok(ServerMessage::Welcome(ref w)) = parsed {
-                            liveness_limit_ms = ws_liveness_limit_ms(w);
-                        }
                         if push_or_overflow(
                             &reader_queue,
                             &reader_notify,
@@ -1451,7 +1569,7 @@ impl WsClient {
             reader_notify.notify_one();
         });
 
-        let mut client = Self {
+        Ok(Self {
             writer,
             queue,
             notify,
@@ -1460,28 +1578,10 @@ impl WsClient {
             heartbeat_timeout_ms,
             close_info,
             max_queue,
-            liveness_limit_ms: default_liveness_ms,
+            liveness_limit_ms,
             reader_task: Some(reader_task),
-            welcome: Value::Null,
-        };
-
-        let hello = ClientMessage::Hello {
-            protocol: WS_PROTOCOL_VERSION,
-            token: token.to_owned(),
-        };
-        client.send_message(&hello).await?;
-
-        match client.next_message().await? {
-            ServerMessage::Welcome(w) => {
-                client.liveness_limit_ms = ws_liveness_limit_ms(&w);
-                client.welcome = w;
-                Ok(client)
-            }
-            ServerMessage::Error(e) => Err(ws_handshake_error(&e)),
-            other => Err(Error::InvalidConfig(format!(
-                "expected welcome frame after hello, got {other:?}"
-            ))),
-        }
+            welcome,
+        })
     }
 
     /// Returns the `welcome` payload received during the handshake.
@@ -3638,5 +3738,144 @@ mod tests {
             frames[2],
             serde_json::json!({"type": "subscribe", "id": 3, "scope": "all"})
         );
+    }
+
+    #[tokio::test]
+    async fn ws_connect_times_out_against_silent_tcp_listener_and_closes_socket() {
+        use tokio::io::AsyncReadExt;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            // Drain HTTP Upgrade request and never send 101; expect client to close socket.
+            let mut buf = [0u8; 4096];
+            loop {
+                match sock.read(&mut buf).await {
+                    Ok(0) => break,
+                    Ok(_) => continue,
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let url = format!("ws://{addr}/ws");
+        let timeout = Duration::from_millis(200);
+        let start = Instant::now();
+        let err = WsClient::connect_with_timeout(&url, "tok.test", timeout)
+            .await
+            .unwrap_err();
+        let elapsed = start.elapsed();
+
+        assert!(
+            matches!(
+                err,
+                Error::ConnectTimeout {
+                    timeout: t,
+                    stage: "ws-upgrade",
+                } if t == timeout
+            ),
+            "expected ConnectTimeout(ws-upgrade), got {err:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "expected connect timeout within 1s, took {elapsed:?}"
+        );
+        tokio::time::timeout(Duration::from_secs(1), server)
+            .await
+            .expect("client must close socket on ws-upgrade timeout")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn ws_connect_times_out_when_server_sends_101_then_stays_silent_no_welcome() {
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::accept_async;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            // Complete HTTP 101 Switching Protocols upgrade, read hello, then stay silent.
+            let mut ws = accept_async(sock).await.unwrap();
+            let hello = ws.next().await.unwrap().unwrap();
+            assert!(matches!(hello, Message::Text(_)));
+            // Wait for client to close the socket upon timeout.
+            while let Some(Ok(_)) = ws.next().await {}
+        });
+
+        let url = format!("ws://{addr}/ws");
+        let timeout = Duration::from_millis(200);
+        let start = Instant::now();
+        let err = WsClient::connect_with_timeout(&url, "tok.test", timeout)
+            .await
+            .unwrap_err();
+        let elapsed = start.elapsed();
+
+        assert!(
+            matches!(
+                err,
+                Error::ConnectTimeout {
+                    timeout: t,
+                    stage: "ws-welcome",
+                } if t == timeout
+            ),
+            "expected ConnectTimeout(ws-welcome), got {err:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "expected welcome timeout within 1s, took {elapsed:?}"
+        );
+        tokio::time::timeout(Duration::from_secs(1), server)
+            .await
+            .expect("client must close socket on ws-welcome timeout")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn ws_connect_with_timeout_preserves_liveness_after_welcome() {
+        use std::sync::Arc;
+        use tokio::net::TcpListener;
+        use tokio::sync::Notify;
+        use tokio_tungstenite::accept_async;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hold = Arc::new(Notify::new());
+        let server_hold = Arc::clone(&hold);
+
+        let server = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(sock).await.unwrap();
+            let _ = ws.next().await.unwrap().unwrap();
+            ws.send(Message::Text(
+                r#"{"type":"welcome","protocol":1,"feed":1,"heartbeatMs":50}"#.into(),
+            ))
+            .await
+            .unwrap();
+            server_hold.notified().await;
+            drop(ws);
+        });
+
+        let url = format!("ws://{addr}/ws");
+        let mut client =
+            WsClient::connect_with_timeout(&url, "tok.test", Duration::from_millis(500))
+                .await
+                .unwrap();
+        assert_eq!(client.liveness_timeout(), Duration::from_millis(150));
+
+        let err = tokio::time::timeout(Duration::from_secs(1), client.next_message())
+            .await
+            .expect("liveness timeout must fire")
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::HeartbeatTimeout { limit_ms: 150 }),
+            "expected HeartbeatTimeout(150), got {err:?}"
+        );
+        hold.notify_one();
+        server.await.unwrap();
     }
 }

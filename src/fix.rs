@@ -14,8 +14,8 @@ use tokio_rustls::client::TlsStream;
 
 use crate::error::{Error, Result};
 use crate::types::{
-    ExecInst, FixOrdType, Lots, MassCancelScope, PositionSide, Side, Tif, TriggerSource,
-    connect_tls, read_frame_with_liveness,
+    DEFAULT_CONNECT_TIMEOUT, ExecInst, FixOrdType, Lots, MassCancelScope, PositionSide, Side, Tif,
+    TriggerSource, connect_tls_with_deadline, read_frame_with_deadline, read_frame_with_liveness,
 };
 
 /// FIX 4.4 BeginString value (`8=FIX.4.4`).
@@ -429,6 +429,9 @@ pub struct FixClient<S = TlsStream<TcpStream>> {
     sender_comp_id: String,
     token: String,
     next_seq_num: u64,
+    connect_timeout: Duration,
+    logon_deadline: Option<Instant>,
+    connect_timed_out: bool,
     liveness_timeout: Duration,
     last_rx: Instant,
     heartbeat_timeout_ms: Option<u64>,
@@ -441,6 +444,8 @@ impl<S> fmt::Debug for FixClient<S> {
             .field("account_id", &self.account_id)
             .field("sender_comp_id", &self.sender_comp_id)
             .field("next_seq_num", &self.next_seq_num)
+            .field("connect_timeout", &self.connect_timeout)
+            .field("connect_timed_out", &self.connect_timed_out)
             .field("liveness_timeout", &self.liveness_timeout)
             .field("heartbeat_timeout_ms", &self.heartbeat_timeout_ms)
             .field("closed", &self.closed)
@@ -452,24 +457,69 @@ impl<S> fmt::Debug for FixClient<S> {
 impl FixClient<TlsStream<TcpStream>> {
     /// Connects over TLS to `host:port` for `account_id` with Ed25519 `token`.
     ///
+    /// Enforces [`DEFAULT_CONNECT_TIMEOUT`] (10 seconds) across TCP connect and
+    /// TLS handshake, and also uses the same limit when waiting for the server's
+    /// FIX `Logon (35=A)` response after [`FixClient::logon`]. Use
+    /// [`Self::connect_with_timeout`] to configure a custom deadline.
+    ///
     /// Call [`FixClient::logon`] immediately after connecting.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Io`] or [`Error::Tls`].
+    /// Returns [`Error::ConnectTimeout`], [`Error::Io`], or [`Error::Tls`].
     pub async fn connect(
         host: &str,
         port: u16,
         account_id: u32,
         token: impl Into<String>,
     ) -> Result<Self> {
-        let stream = connect_tls(host, port).await?;
-        Ok(Self::from_stream(stream, account_id, token))
+        Self::connect_with_timeout(host, port, account_id, token, DEFAULT_CONNECT_TIMEOUT).await
+    }
+
+    /// Connects over TLS to `host:port` for `account_id` with Ed25519 `token`,
+    /// enforcing `timeout` across TCP connect and TLS handshake, and storing
+    /// `timeout` as the logon-response deadline enforced after [`FixClient::logon`].
+    ///
+    /// On timeout, the underlying socket is dropped immediately and
+    /// [`Error::ConnectTimeout`] is returned.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::InvalidConfig`] if `timeout` is zero,
+    /// [`Error::ConnectTimeout`] if TCP connect or the TLS handshake exceeds
+    /// `timeout`, or [`Error::Io`] / [`Error::Tls`].
+    pub async fn connect_with_timeout(
+        host: &str,
+        port: u16,
+        account_id: u32,
+        token: impl Into<String>,
+        timeout: Duration,
+    ) -> Result<Self> {
+        if timeout.is_zero() {
+            return Err(Error::InvalidConfig(
+                "connect timeout must be greater than zero".to_owned(),
+            ));
+        }
+        let deadline = Instant::now() + timeout;
+        let stream = connect_tls_with_deadline(host, port, deadline, timeout).await?;
+        Ok(Self::from_stream_with_timeout(
+            stream, account_id, token, timeout,
+        ))
     }
 }
 
 impl<S> FixClient<S> {
+    #[cfg(test)]
     fn from_stream(stream: S, account_id: u32, token: impl Into<String>) -> Self {
+        Self::from_stream_with_timeout(stream, account_id, token, DEFAULT_CONNECT_TIMEOUT)
+    }
+
+    fn from_stream_with_timeout(
+        stream: S,
+        account_id: u32,
+        token: impl Into<String>,
+        connect_timeout: Duration,
+    ) -> Self {
         Self {
             stream,
             read_buf: BytesMut::with_capacity(8192),
@@ -477,6 +527,9 @@ impl<S> FixClient<S> {
             sender_comp_id: format!("ACC{account_id}"),
             token: token.into(),
             next_seq_num: 1,
+            connect_timeout,
+            logon_deadline: None,
+            connect_timed_out: false,
             liveness_timeout: Duration::from_secs(
                 DEFAULT_FIX_HEARTBEAT_SECS.saturating_mul(FIX_LIVENESS_MULTIPLIER),
             ),
@@ -490,6 +543,13 @@ impl<S> FixClient<S> {
     #[must_use]
     pub fn sender_comp_id(&self) -> &str {
         &self.sender_comp_id
+    }
+
+    /// Returns the configured connect and logon handshake timeout (default 10 s).
+    #[must_use]
+    #[inline]
+    pub const fn connect_timeout(&self) -> Duration {
+        self.connect_timeout
     }
 
     /// Returns the silent-cut liveness limit (`3 * HeartBtInt`, defaulting to 90 s).
@@ -506,6 +566,12 @@ impl<S> FixClient<S> {
     }
 
     fn closed_error(&self) -> Option<Error> {
+        if self.connect_timed_out {
+            return Some(Error::ConnectTimeout {
+                timeout: self.connect_timeout,
+                stage: "fix-logon",
+            });
+        }
         if let Some(limit_ms) = self.heartbeat_timeout_ms {
             return Some(Error::HeartbeatTimeout { limit_ms });
         }
@@ -520,10 +586,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin> FixClient<S> {
     /// Sends a FIX 4.4 `Logon (A)` message with `ResetSeqNumFlag (141)=Y`,
     /// `Username (553)`, `Password (554)`, and optional `CancelOnDisconnect (20001)`.
     ///
+    /// Arms the logon handshake deadline ([`Self::connect_timeout`], default 10 s)
+    /// so that subsequent [`Self::next_message`] calls waiting for the server's
+    /// `Logon (35=A)` response fail with [`Error::ConnectTimeout`] rather than
+    /// waiting for the full `3 * HeartBtInt` session liveness window. Once the
+    /// server's `Logon (35=A)` arrives, normal liveness detection applies.
+    ///
     /// # Errors
     ///
-    /// Returns [`Error::ConnectionClosed`], [`Error::Io`], or [`Error::InvalidConfig`]
-    /// if `heartbeat_secs` is not in `1..=120`.
+    /// Returns [`Error::ConnectTimeout`], [`Error::ConnectionClosed`], [`Error::Io`],
+    /// or [`Error::InvalidConfig`] if `heartbeat_secs` is not in `1..=120`.
     pub async fn logon(&mut self, heartbeat_secs: u16, cod: Option<bool>) -> Result<()> {
         if let Some(err) = self.closed_error() {
             return Err(err);
@@ -537,6 +609,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> FixClient<S> {
             Duration::from_secs(u64::from(heartbeat_secs).saturating_mul(FIX_LIVENESS_MULTIPLIER));
         self.last_rx = Instant::now();
         self.next_seq_num = 1;
+        let deadline = Instant::now() + self.connect_timeout;
         let mut body = vec![
             (98, "0".to_owned()),
             (108, heartbeat_secs.to_string()),
@@ -547,7 +620,24 @@ impl<S: AsyncRead + AsyncWrite + Unpin> FixClient<S> {
         if let Some(flag) = cod {
             body.push((20001, if flag { "Y" } else { "N" }.to_owned()));
         }
-        self.send_raw("A", &body).await
+        match tokio::time::timeout_at(deadline, self.send_raw("A", &body)).await {
+            Ok(Ok(())) => {
+                self.logon_deadline = Some(deadline);
+                Ok(())
+            }
+            Ok(Err(err)) => Err(err),
+            Err(_) => {
+                self.closed = true;
+                self.connect_timed_out = true;
+                self.logon_deadline = None;
+                let _ =
+                    tokio::time::timeout(Duration::from_millis(50), self.stream.shutdown()).await;
+                Err(Error::ConnectTimeout {
+                    timeout: self.connect_timeout,
+                    stage: "fix-logon",
+                })
+            }
+        }
     }
 
     /// Sends a FIX 4.4 `Logout (5)` message.
@@ -909,39 +999,75 @@ impl<S: AsyncRead + AsyncWrite + Unpin> FixClient<S> {
     /// example on a periodic heartbeat tick) neither loses bytes nor resets the
     /// liveness window.
     ///
-    /// Enforces the negotiated liveness limit (`3 * HeartBtInt`, defaulting to 90 s).
+    /// While waiting for the server's `Logon (35=A)` answer after [`Self::logon`],
+    /// enforces [`Self::connect_timeout`] (default 10 s) and returns
+    /// [`Error::ConnectTimeout`] on expiry. Once `Logon (35=A)` is received,
+    /// enforces the negotiated liveness limit (`3 * HeartBtInt`, defaulting to 90 s).
     /// If nothing arrives within that window, marks the session closed and returns
     /// [`Error::HeartbeatTimeout`]; every subsequent read or send also returns
     /// [`Error::HeartbeatTimeout`].
     ///
     /// # Errors
     ///
-    /// Returns [`Error::HeartbeatTimeout`], [`Error::ConnectionClosed`], [`Error::Io`],
-    /// or [`Error::FixProtocol`].
+    /// Returns [`Error::ConnectTimeout`], [`Error::HeartbeatTimeout`],
+    /// [`Error::ConnectionClosed`], [`Error::Io`], or [`Error::FixProtocol`].
     pub async fn next_message(&mut self) -> Result<FixMessage> {
         if let Some(err) = self.closed_error() {
             return Err(err);
         }
-        let raw = read_frame_with_liveness(
-            &mut self.stream,
-            &mut self.read_buf,
-            &mut self.last_rx,
-            self.liveness_timeout,
-            &mut self.heartbeat_timeout_ms,
-            &mut self.closed,
-            try_extract_frame,
-        )
-        .await?;
+        let raw = if let Some(deadline) = self.logon_deadline {
+            match read_frame_with_deadline(
+                &mut self.stream,
+                &mut self.read_buf,
+                deadline,
+                self.connect_timeout,
+                "fix-logon",
+                &mut self.closed,
+                try_extract_frame,
+            )
+            .await
+            {
+                Ok(raw) => {
+                    self.last_rx = Instant::now();
+                    raw
+                }
+                Err(Error::ConnectTimeout { timeout, stage }) => {
+                    self.connect_timed_out = true;
+                    self.logon_deadline = None;
+                    let _ = tokio::time::timeout(Duration::from_millis(50), self.stream.shutdown())
+                        .await;
+                    return Err(Error::ConnectTimeout { timeout, stage });
+                }
+                Err(err) => {
+                    self.logon_deadline = None;
+                    return Err(err);
+                }
+            }
+        } else {
+            read_frame_with_liveness(
+                &mut self.stream,
+                &mut self.read_buf,
+                &mut self.last_rx,
+                self.liveness_timeout,
+                &mut self.heartbeat_timeout_ms,
+                &mut self.closed,
+                try_extract_frame,
+            )
+            .await?
+        };
         let msg = decode_message(&raw)?;
-        if msg.msg_type == FixMsgType::Logon
-            && let Some(hb_str) = msg.get(108)
-            && let Ok(hb_secs) = hb_str.parse::<u64>()
-            && hb_secs > 0
-        {
-            self.liveness_timeout =
-                Duration::from_secs(hb_secs.saturating_mul(FIX_LIVENESS_MULTIPLIER));
+        if msg.msg_type == FixMsgType::Logon {
+            self.logon_deadline = None;
+            if let Some(hb_str) = msg.get(108)
+                && let Ok(hb_secs) = hb_str.parse::<u64>()
+                && hb_secs > 0
+            {
+                self.liveness_timeout =
+                    Duration::from_secs(hb_secs.saturating_mul(FIX_LIVENESS_MULTIPLIER));
+            }
         }
         if msg.msg_type == FixMsgType::Logout {
+            self.logon_deadline = None;
             self.closed = true;
         }
         Ok(msg)
@@ -1979,6 +2105,189 @@ mod tests {
             )
             .await
             .unwrap();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn fix_connect_times_out_against_silent_tls_listener_and_closes_socket() {
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            loop {
+                match sock.read(&mut buf).await {
+                    Ok(0) => break,
+                    Ok(_) => continue,
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let timeout = Duration::from_millis(200);
+        let start = Instant::now();
+        let err =
+            FixClient::connect_with_timeout("127.0.0.1", addr.port(), 42, "tok.test", timeout)
+                .await
+                .unwrap_err();
+        let elapsed = start.elapsed();
+
+        assert!(
+            matches!(
+                err,
+                Error::ConnectTimeout {
+                    timeout: t,
+                    stage: "tls",
+                } if t == timeout
+            ),
+            "expected ConnectTimeout(tls), got {err:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "expected connect timeout within 1s, took {elapsed:?}"
+        );
+        tokio::time::timeout(Duration::from_secs(1), server)
+            .await
+            .expect("client must close socket on connect timeout")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn fix_logon_wait_times_out_within_connect_timeout_not_heartbeat_liveness() {
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = BytesMut::with_capacity(512);
+            loop {
+                if let Some(raw) = try_extract_frame(&mut buf).unwrap() {
+                    let msg = decode_message(&raw).unwrap();
+                    assert_eq!(msg.msg_type, FixMsgType::Logon);
+                    break;
+                }
+                let n = sock.read_buf(&mut buf).await.unwrap();
+                assert!(n > 0);
+            }
+            // Stay silent (never answer Logon); expect client to shut down socket.
+            let mut tail = [0u8; 64];
+            let n = sock.read(&mut tail).await.unwrap();
+            assert_eq!(
+                n, 0,
+                "expected client to shut down socket on fix-logon timeout"
+            );
+        });
+
+        let timeout = Duration::from_millis(200);
+        let stream = TcpStream::connect(addr).await.unwrap();
+        let mut client = FixClient::from_stream_with_timeout(stream, 42, "tok.test", timeout);
+        assert_eq!(client.connect_timeout(), timeout);
+
+        // Request 30s heartbeat (90s liveness), but logon wait must still fail at 200ms!
+        client.logon(30, None).await.unwrap();
+        assert_eq!(client.liveness_timeout(), Duration::from_secs(90));
+
+        let start = Instant::now();
+        let err = client.next_message().await.unwrap_err();
+        let elapsed = start.elapsed();
+
+        assert!(
+            matches!(
+                err,
+                Error::ConnectTimeout {
+                    timeout: t,
+                    stage: "fix-logon",
+                } if t == timeout
+            ),
+            "expected ConnectTimeout(fix-logon), got {err:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "expected logon timeout within 1s (not 90s), took {elapsed:?}"
+        );
+
+        // Subsequent send must also return ConnectTimeout.
+        let send_err = client.heartbeat(None).await.unwrap_err();
+        assert!(
+            matches!(
+                send_err,
+                Error::ConnectTimeout {
+                    timeout: t,
+                    stage: "fix-logon",
+                } if t == timeout
+            ),
+            "expected ConnectTimeout(fix-logon) on subsequent send, got {send_err:?}"
+        );
+
+        tokio::time::timeout(Duration::from_secs(1), server)
+            .await
+            .expect("client must close socket on fix-logon timeout")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn fix_logon_success_switches_back_to_normal_liveness_detection() {
+        use std::sync::Arc;
+        use tokio::net::TcpListener;
+        use tokio::sync::Notify;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hold = Arc::new(Notify::new());
+        let server_hold = Arc::clone(&hold);
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = BytesMut::with_capacity(512);
+            loop {
+                if let Some(raw) = try_extract_frame(&mut buf).unwrap() {
+                    let msg = decode_message(&raw).unwrap();
+                    assert_eq!(msg.msg_type, FixMsgType::Logon);
+                    break;
+                }
+                let n = sock.read_buf(&mut buf).await.unwrap();
+                assert!(n > 0);
+            }
+            let logon_ack = encode_message(
+                "A",
+                1,
+                FIX_TARGET_COMP_ID,
+                "ACC42",
+                "20261226-12:00:00.000",
+                &[(98, "0".to_owned()), (108, "5".to_owned())],
+            );
+            sock.write_all(&logon_ack).await.unwrap();
+            sock.flush().await.unwrap();
+
+            // Stay silent after Logon ack.
+            server_hold.notified().await;
+            drop(sock);
+        });
+
+        let stream = TcpStream::connect(addr).await.unwrap();
+        let mut client =
+            FixClient::from_stream_with_timeout(stream, 42, "tok.test", Duration::from_millis(500));
+        client.logon(5, None).await.unwrap();
+        let ack = client.next_message().await.unwrap();
+        assert_eq!(ack.msg_type, FixMsgType::Logon);
+        assert_eq!(client.liveness_timeout(), Duration::from_secs(15));
+
+        // After Logon succeeds, normal liveness detection applies (HeartbeatTimeout, not ConnectTimeout).
+        client.set_liveness_timeout(Duration::from_millis(150));
+        let err = tokio::time::timeout(Duration::from_secs(1), client.next_message())
+            .await
+            .expect("liveness timeout must fire")
+            .unwrap_err();
+        assert!(
+            matches!(err, Error::HeartbeatTimeout { limit_ms: 150 }),
+            "expected HeartbeatTimeout(150), got {err:?}"
+        );
+        hold.notify_one();
         server.await.unwrap();
     }
 }

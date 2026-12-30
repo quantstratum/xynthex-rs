@@ -48,8 +48,8 @@ pub use trading::{
     plan_close_all, plan_close_position,
 };
 pub use types::{
-    CancelReason, CashQuanta, ClientConfig, Dec128, ExecInst, Lots, MassCancelOutcome,
-    MassCancelScope, MassCancelSide, PositionMode, PositionModeRejectReason, PositionSide,
-    ReasonCode, SignedLots, Ticks, TriggerReject,
+    CancelReason, CashQuanta, ClientConfig, DEFAULT_CONNECT_TIMEOUT, Dec128, ExecInst, Lots,
+    MassCancelOutcome, MassCancelScope, MassCancelSide, PositionMode, PositionModeRejectReason,
+    PositionSide, ReasonCode, SignedLots, Ticks, TriggerReject,
 };
 pub use ws::{DEFAULT_WS_MAX_QUEUE, SubscribeOptions, WS_MAX_MESSAGE_BYTES, WsCloseInfo};
